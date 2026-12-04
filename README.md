@@ -1,6 +1,7 @@
 # Tributary
 
 [![MPC Plugins](https://mpcplugins.github.io/badge/tributary.svg)](https://thediskking.com/plugins/tributary/)
+[![CI](https://github.com/stampman3000-jpg/mpc-tributary/actions/workflows/ci.yml/badge.svg)](https://github.com/stampman3000-jpg/mpc-tributary/actions/workflows/ci.yml)
 
 ![Tributary](screenshots/tributary.png)
 
