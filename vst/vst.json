@@ -9,6 +9,7 @@
   "params": "params.json",
   "layout": "layout.conf",
   "art": "html",
+  "skin_post": "sounds_tile.py",
   "build": {
     "root": "..",
     "sources": [
