@@ -80,7 +80,7 @@ Not checked on hardware. The official SDK `host-sim` was not pointed at Tributar
 
 Not this pass. When you do:
 
-1. Build against a current [mpc-vst-plugins](https://github.com/sd88me/mpc-vst-plugins) that has `song_pos` in `wrapper/engine.h`. `vst.json` already sets `HAS_SONG_POS`. The October 2026 toolchain does not call `song_pos`, so a binary from that tree would never see the playhead and Capture would stay on Armed. Do not copy `vst2_wrap.c` into this repo.
+1. Build against a current [mpc-vst-plugins](https://github.com/open-mpc/mpc-vst-plugins) that has `song_pos` in `wrapper/engine.h`. `vst.json` already sets `HAS_SONG_POS`. The October 2026 toolchain does not call `song_pos`, so a binary from that tree would never see the playhead and Capture would stay on Armed. Do not copy `vst2_wrap.c` into this repo.
 2. The commands are the ones in the README. They compile `src/probe.c` and `src/capture.c`.
 3. Copy `tributary.so` in with a temporary name, then `mv` it over the old file, in both the project folder and `VST2 Plugins/johnny - VST - Tributary`. Leave the previous `.so` beside it. Update the skin the same way as a normal Tributary install. The `plugin.json` that is already on the card can stay. Bump its version string to `1.2.0` if you want the browser to show the new one.
 4. Take Tributary off the track and put it back, or restart when you were going to anyway. A new project does not rescan by itself.
