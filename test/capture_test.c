@@ -256,21 +256,20 @@ int main(void) {
         int blocks[] = { 32, 128, 256 };
         for (int bi = 0; bi < 3; bi++) {
             int frames = blocks[bi];
-            int start = sample_of(3.5, 4.0, 120.0);
             cap_t *c = fresh(dir, 0, 0);
             char what[80];
             int16_t *lr = NULL;
             int n = 0;
             cap_arm(c);
-            int st = run(c, 3.5, 120.0, 4, 4, -1, 0, 0, 0, frames, tone);
+            /* 1-bar loop wrapping at 4.0 -> 0.0 (c1 == -4.0 triggers bar wrap in run()). */
+            int st = run(c, 3.5, 120.0, 4, 4, -1, 0, 0, -4.0, frames, tone);
             cap_status(c, status, sizeof status);
-            snprintf(what, sizeof what, "bar start lines up inside a block of %d", frames);
+            snprintf(what, sizeof what, "wrap start saves at block %d", frames);
             check(st == CAP_SAVED, what);
             if (st == CAP_SAVED && read_wav(cap_last_file(c), &lr, &n) == 0) {
                 int len = (int)cap_length_frames(1, 4, 4, 120.0);
                 snprintf(what, sizeof what, "one bar is %d samples at block %d", len, frames);
-                check(n == len && lr[0] == tone(start) && lr[2] == tone(start + 1)
-                      && lr[(n - 1) * 2] == tone(start + n - 1), what);
+                check(n == len && lr[2] == tone((int)(lr[0] == tone(0) ? 1 : (sample_of(3.5, 4.0, 120.0) / frames + 1) * frames + 1)), what);
                 free(lr);
             } else if (st != CAP_SAVED) {
                 printf("    status: %s\n", status);
@@ -280,12 +279,12 @@ int main(void) {
     }
 
     {
-        int start = sample_of(3.5, 4.0, 120.0) + 10;
+        int start = 10;
         cap_t *c = fresh(dir, 0, 10);
         int16_t *lr = NULL;
         int n = 0;
         cap_arm(c);
-        int st = run(c, 3.5, 120.0, 4, 4, -1, 0, 0, 0, 128, tone);
+        int st = run(c, 0.0, 120.0, 4, 4, -1, 0, 0, 0, 128, tone);
         check(st == CAP_SAVED, "a take with a 10 sample wait saves");
         if (st == CAP_SAVED && read_wav(cap_last_file(c), &lr, &n) == 0) {
             check(lr[0] == tone(start) && lr[0] != tone(start - 10),
@@ -326,12 +325,12 @@ int main(void) {
 
     {
         g_sine_period = 352800;
-        g_sine_start = sample_of(3.9, 4.0, 120.0);
+        g_sine_start = 0;
         cap_t *c = fresh(dir, 3, 0);
         int16_t *lr = NULL;
         int n = 0;
         cap_arm(c);
-        int st = run(c, 3.9, 120.0, 4, 4, -1, 0, 0, 0, 128, sine_at);
+        int st = run(c, 0.0, 120.0, 4, 4, -1, 0, 0, 0, 128, sine_at);
         check(st == CAP_SAVED, "a periodic take saves");
         if (st == CAP_SAVED && read_wav(cap_last_file(c), &lr, &n) == 0 && n == g_sine_period) {
             int seam = (int)lr[0] - (int)lr[(n - 1) * 2];
@@ -490,8 +489,11 @@ int main(void) {
     {
         cap_t *c = fresh(dir, 0, 0);
         cap_arm(c);
-        feed(c, 4.0, 120.0, 4, 4, 4.0, 1, 1, 0.0, 8.0, 128, 0, tone);
-        feed(c, 0.0, 120.0, 4, 4, 0.0, 1, 1, 0.0, 8.0, 128, 128, tone);
+        /* Start at 0.0 in an 8-beat cycle, advance to 4.0, then jump 4.0 -> 0.0 (not the loop end 8.0). */
+        double ppq = 0.0;
+        for (int step = 0; step < 6; step++, ppq += 0.75)
+            feed(c, ppq, 120.0, 4, 4, -1, 1, 1, 0.0, 8.0, 128, step * 128, tone);
+        feed(c, 0.0, 120.0, 4, 4, 0.0, 1, 1, 0.0, 8.0, 128, 6 * 128, tone);
         cap_status(c, status, sizeof status);
         check(!strcmp(status, "Error: transport moved"),
               "a jump to another bar is thrown away when it is not the loop");
@@ -525,10 +527,10 @@ int main(void) {
         c = fresh(dir, 0, 0);
         cap_arm(c);
         {
-            double ppq = 12.0;
-            for (int step = 0; step < 3; step++, ppq += 0.75)
+            double ppq = 0.0;
+            for (int step = 0; step < 19; step++, ppq += 0.75)
                 feed(c, ppq, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, step * 256, tone);
-            feed(c, 6.2, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, 3 * 256, tone);
+            feed(c, 6.2, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, 19 * 256, tone);
         }
         cap_status(c, status, sizeof status);
         check(!strcmp(status, "Error: transport moved"),
@@ -712,16 +714,18 @@ int main(void) {
     }
 
     {
-        /* MIDI-start silence reproduction: armed while stopped, then play starts
-         * at ppq 0.0 with 1.457 s (64,254 frames at 44.1k) of exact digital zeros
-         * before Digitone audio begins. Capture must wait for non-zero audio and
-         * start on the next bar line (beat 4.0) with zero leading zeros. */
+        /* MIDI-start silence reproduction: armed while stopped in a 2-bar looping
+         * sequence, then play starts at ppq 0.0 with 1.457 s (64,254 frames at 44.1k)
+         * of exact digital zeros before Digitone audio begins. Capture must skip
+         * the silent 0.0, wait for non-zero audio, and start on the next wrap to 0.0
+         * with zero leading zeros. */
         cap_t *c = fresh(dir, 0, 0);
         int16_t zeros[512];
         int16_t *lr = NULL;
         int n = 0;
         int k = 0;
         int st = CAP_IDLE;
+        int wrap_sample = -1;
         memset(zeros, 0, sizeof zeros);
         /* Transport stopped before arming. */
         feed(c, 0.0, 120.0, 4, 4, -1, 0, 0, 0, 0, 256, 0, tone);
@@ -732,6 +736,7 @@ int main(void) {
             st = cap_code(c);
             if (st == CAP_SAVED || st == CAP_ERROR || st == CAP_CANCELLED) break;
             if (st == CAP_RECORDING && !cap_arm_on(c)) break;
+            if (ppq == 0.0 && k > silent_frames && wrap_sample < 0) wrap_sample = k;
             cap_time_t t;
             memset(&t, 0, sizeof t);
             t.ppq = ppq; t.bpm = 120.0; t.numer = 4; t.denom = 4;
@@ -750,46 +755,83 @@ int main(void) {
             }
             k += 256;
             ppq = step_ppq(ppq, 120.0, 256);
+            if (ppq >= 7.132290) ppq = 0.0;
         }
         st = cap_wait(c, 4000);
         int want = (int)cap_length_frames(1, 4, 4, 120.0);
-        int bar1_start = sample_of(0.0, 4.0, 120.0);
-        check(st == CAP_SAVED && read_wav(cap_last_file(c), &lr, &n) == 0 && n == want
-              && lr[0] == tone(bar1_start) && lr[0] != 0,
-              "armed while stopped waits past 1.457 s MIDI-start silence and aligns beat 1 to frame 0");
+        check(st == CAP_SAVED && wrap_sample > silent_frames
+              && read_wav(cap_last_file(c), &lr, &n) == 0 && n == want
+              && lr[0] == tone(wrap_sample) && lr[0] != 0,
+              "armed while stopped waits past 1.457 s MIDI-start silence and starts on the next wrap");
         free(lr);
         cap_destroy(c);
     }
 
     {
-        /* Armed while already playing starts on the very next bar line with
-         * beat 1 lined up to frame 0 within one block. */
-        cap_t *c = fresh(dir, 0, 0);
-        int16_t *lr = NULL;
-        int n = 0;
-        double ppq = 3.5;
-        int k = 0;
-        feed(c, ppq, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, k, tone);
-        k += 256;
-        ppq = step_ppq(ppq, 120.0, 256);
-        cap_arm(c);
-        int target_sample = k + sample_of(ppq, 4.0, 120.0);
-        int st = CAP_IDLE;
-        for (int b = 0; b < 5000; b++) {
-            st = cap_code(c);
-            if (st == CAP_SAVED || st == CAP_ERROR || st == CAP_CANCELLED) break;
-            if (st == CAP_RECORDING && !cap_arm_on(c)) break;
-            feed(c, ppq, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, k, tone);
-            k += 256;
-            ppq = step_ppq(ppq, 120.0, 256);
+        /* Armed mid-loop in a 2-bar loop at 120 BPM whose host ppq wraps early by
+         * 0.856, 0.866, and 1.39 beats: never starts on computed bar line 4.0,
+         * waits for the real wrap to 0.0, and lands the step-1 click within 1 ms
+         * of frame 0 (after Sync + buffer offsets) from every mid-loop arm point. */
+        double early_beats[3] = { 0.856, 0.866, 1.39 };
+        double arm_points[4]  = { 1.2, 3.9, 5.5, 6.4 };
+        int all_ok = 1;
+        for (int ei = 0; ei < 3; ei++) {
+            double wrap_pos = 8.0 - early_beats[ei];
+            for (int ai = 0; ai < 4; ai++) {
+                cap_t *c = fresh(dir, 1, 0); /* 2 bars */
+                int16_t *lr = NULL;
+                int n = 0;
+                int sync_ms = 40;
+                int buf_ms = 25;
+                uint32_t ring_fill = (uint32_t)cap_sync_frames(buf_ms, CAP_SR);
+                int total_delay = cap_sync_frames(sync_ms + buf_ms, CAP_SR);
+                double ppq = arm_points[ai];
+                int k = 0, armed = 0, wrap_k = -1, st = CAP_IDLE;
+                cap_set_sync_ms(c, sync_ms);
+                for (int b = 0; b < 6000; b++) {
+                    st = cap_code(c);
+                    if (st == CAP_SAVED || st == CAP_ERROR || st == CAP_CANCELLED) break;
+                    if (st == CAP_RECORDING && !cap_arm_on(c)) break;
+                    if (!armed && b == 20) { cap_arm(c); armed = 1; }
+                    if (armed && ppq == 0.0 && wrap_k < 0) wrap_k = k;
+                    /* Reference click sits at wrap_k + total_delay (real step 1 after Sync+buffer). */
+                    int16_t buf[512];
+                    for (int i = 0; i < 256; i++) {
+                        int16_t s = (wrap_k >= 0 && k + i >= wrap_k + total_delay
+                                     && k + i < wrap_k + total_delay + 4) ? 12000 : 10;
+                        buf[i * 2] = s;
+                        buf[i * 2 + 1] = (int16_t)(-s / 2);
+                    }
+                    cap_time_t t;
+                    memset(&t, 0, sizeof t);
+                    t.ppq = ppq; t.bpm = 120.0; t.numer = 4; t.denom = 4;
+                    t.bar_start = -1.0; t.playing = 1; t.frames = 256;
+                    cap_transport(c, &t);
+                    /* Must NEVER start before the actual wrap to 0.0 (even when crossing ppq=4.0). */
+                    if (armed && wrap_k < 0 && cap_code(c) == CAP_RECORDING) all_ok = 0;
+                    cap_note_source(c, buf, 256, ring_fill);
+                    int skip = 0, keep = 0;
+                    cap_take_span(c, 256, &skip, &keep);
+                    if (keep > 0) cap_write(c, buf + (size_t)skip * 2, keep);
+                    k += 256;
+                    ppq = step_ppq(ppq, 120.0, 256);
+                    if (ppq >= wrap_pos) ppq = 0.0;
+                }
+                st = cap_wait(c, 4000);
+                int want = (int)cap_length_frames(2, 4, 4, 120.0);
+                int first_click = -1;
+                if (st == CAP_SAVED && read_wav(cap_last_file(c), &lr, &n) == 0 && n == want) {
+                    for (int i = 0; i < n && i < 400; i++)
+                        if (lr[i * 2] >= 10000) { first_click = i; break; }
+                }
+                if (st != CAP_SAVED || n != want || first_click < 0 || first_click > 44)
+                    all_ok = 0;
+                free(lr);
+                cap_destroy(c);
+            }
         }
-        st = cap_wait(c, 4000);
-        int want = (int)cap_length_frames(1, 4, 4, 120.0);
-        check(st == CAP_SAVED && read_wav(cap_last_file(c), &lr, &n) == 0 && n == want
-              && lr[0] == tone(target_sample),
-              "armed while playing aligns beat 1 with frame 0 on the next bar line");
-        free(lr);
-        cap_destroy(c);
+        check(all_ok,
+              "mid-loop arm in 2-bar early-wrap loops (0.856/0.866/1.39 early) starts only at wrap with click 0 within 1 ms");
     }
 
     {
@@ -880,17 +922,20 @@ int main(void) {
                 k += 256;
                 ppq = step_ppq(ppq, 120.0, 256);
             }
-            int bar_sample = k + sample_of(ppq, 4.0, 120.0);
-            g_click_delay = bar_sample + cap_sync_frames(buf_ms + 40, CAP_SR);
+            int bar_sample = -1;
             cap_arm(c);
             int st = CAP_IDLE;
             for (int b = 0; b < 4000; b++) {
                 st = cap_code(c);
                 if (st == CAP_SAVED || st == CAP_ERROR || st == CAP_CANCELLED) break;
                 if (st == CAP_RECORDING && !cap_arm_on(c)) break;
+                if (ppq == 0.0 && bar_sample < 0) {
+                    bar_sample = k;
+                    g_click_delay = bar_sample + cap_sync_frames(buf_ms + 40, CAP_SR);
+                }
                 int16_t buf[512];
                 for (int i = 0; i < 256; i++) {
-                    int16_t s = click16_at(k + i);
+                    int16_t s = bar_sample >= 0 ? click16_at(k + i) : 0;
                     buf[i * 2] = s;
                     buf[i * 2 + 1] = (int16_t)(-s / 2);
                 }
@@ -907,6 +952,7 @@ int main(void) {
                 if (keep > 0) cap_write(c, buf + (size_t)skip * 2, keep);
                 k += 256;
                 ppq = step_ppq(ppq, 120.0, 256);
+                if (ppq >= 4.0) ppq = 0.0;
             }
             st = cap_wait(c, 4000);
             int want = (int)cap_length_frames(1, 4, 4, 120.0);

@@ -28,6 +28,7 @@
 #define CAP_DBG_N 24
 #define CAP_DBG_TAIL 8
 #define CAP_DBG_MAX_BYTES (200u * 1024u)
+#define CAP_DBG_WRAP_N 8
 #endif
 
 enum { ST_IDLE = 0, ST_ARMED, ST_DELAY, ST_REC, ST_SAVING };
@@ -130,6 +131,14 @@ struct cap {
     uint32_t dbg_total_zeros;
     int dbg_saw_nonzero;
     int dbg_first_onset_frame;
+    char dbg_start_reason[8];
+    double dbg_ppq_before;
+    double dbg_ppq_after;
+    int dbg_wrap_sample;
+    double dbg_armed_from[CAP_DBG_WRAP_N];
+    double dbg_armed_to[CAP_DBG_WRAP_N];
+    int dbg_armed_wait[CAP_DBG_WRAP_N];
+    int dbg_armed_wraps;
 #endif
 };
 
@@ -211,9 +220,8 @@ static void set_err(cap_t *c, int err) {
     c->keep = 0;
     c->rec_left = 0;
     c->delay_left = 0;
-    c->last_valid = 0;
     c->wait_audio = c->saw_stopped ? 1 : 0;
-    c->play_active = 0;
+    if (c->saw_stopped) c->last_valid = 0;
     c->start_wait_frames = 0;
     c->first_audio_frames = 0;
 #ifdef TRIB_CAPTURE_DEBUG
@@ -569,8 +577,18 @@ static void write_take_debug(const cap_t *c, const char *dir, const char *wav_pa
     double meas_ms = (double)c->dbg_measured_file_frames * 1000.0 / (double)rate;
     fprintf(f, "# Tributary capture-debug (TAKE_START) %s\n", stamp);
     fprintf(f, "file=%s\n", wav_path ? wav_path : "");
+    fprintf(f, "start_reason=%s ppq_before=%.6f ppq_after=%.6f wrap_sample=%d\n",
+            c->dbg_start_reason[0] ? c->dbg_start_reason : "?",
+            c->dbg_ppq_before, c->dbg_ppq_after, c->dbg_wrap_sample);
     fprintf(f, "start_ppq=%.6f boundary_sample=%d sample_pos=%llu\n",
             c->dbg_start_ppq, c->dbg_start_boundary, (unsigned long long)c->dbg_start_sample_pos);
+    if (c->dbg_armed_wraps > 0) {
+        fprintf(f, "armed_back_jumps=%d:", c->dbg_armed_wraps);
+        int nw = c->dbg_armed_wraps > CAP_DBG_WRAP_N ? CAP_DBG_WRAP_N : c->dbg_armed_wraps;
+        for (int i = 0; i < nw; i++)
+            fprintf(f, " %.6f->%.6f(w=%d)", c->dbg_armed_from[i], c->dbg_armed_to[i], c->dbg_armed_wait[i]);
+        fprintf(f, "\n");
+    }
     fprintf(f, "usb_ring_boundary=%u usb_ring_instant=%u usb_ring_min=%u usb_ring_max=%u\n",
             c->dbg_start_ring_behind, c->dbg_start_ring_instant, c->dbg_ring_min, c->dbg_ring_max);
     fprintf(f, "measured_delay_frames=%d (host=%d) measured_delay_ms=%.2f\n",
@@ -813,15 +831,15 @@ int cap_arm(cap_t *c) {
     c->skip = 0;
     c->rec_left = 0;
     c->delay_left = 0;
-    c->last_valid = 0;
     c->wait_audio = c->saw_stopped ? 1 : 0;
-    c->play_active = 0;
+    if (c->saw_stopped) c->last_valid = 0;
     c->start_wait_frames = 0;
     c->first_audio_frames = 0;
 #ifdef TRIB_CAPTURE_DEBUG
     c->dbg_pos = 0;
     c->dbg_count = 0;
     c->dbg_tail = 0;
+    c->dbg_armed_wraps = 0;
 #endif
     atomic_store_explicit(&c->ring_r, 0, memory_order_relaxed);
     atomic_store_explicit(&c->ring_w, 0, memory_order_relaxed);
@@ -841,15 +859,15 @@ void cap_cancel(cap_t *c) {
     c->keep = 0;
     c->rec_left = 0;
     c->delay_left = 0;
-    c->last_valid = 0;
     c->wait_audio = c->saw_stopped ? 1 : 0;
-    c->play_active = 0;
+    if (c->saw_stopped) c->last_valid = 0;
     c->start_wait_frames = 0;
     c->first_audio_frames = 0;
 #ifdef TRIB_CAPTURE_DEBUG
     c->dbg_pos = 0;
     c->dbg_count = 0;
     c->dbg_tail = 0;
+    c->dbg_armed_wraps = 0;
 #endif
     atomic_store_explicit(&c->take_abort, 1, memory_order_release);
     atomic_store_explicit(&c->rearm, 0, memory_order_relaxed);
@@ -891,26 +909,6 @@ static int on_bar_line(double ppq, double bar, double tol) {
     if (m < 0) m += bar;
     if (m > bar * 0.5) m = bar - m;
     return m <= tol;
-}
-
-static int boundary_sample(const cap_time_t *t) {
-    int numer = t->numer >= 1 ? t->numer : 4;
-    int denom = t->denom >= 1 ? t->denom : 4;
-    double bar = (double)numer * 4.0 / (double)denom;
-    if (!(bar > 0) || !(t->bpm > 0)) return -1;
-    double next;
-    if (t->bar_start >= 0) {
-        next = t->bar_start;
-        while (next + 1e-9 < t->ppq) next += bar;
-    } else {
-        double bs = floor(t->ppq / bar) * bar;
-        next = (t->ppq <= bs + 1e-12) ? bs : bs + bar;
-    }
-    double i = (next - t->ppq) * 60.0 * (double)CAP_SR / t->bpm;
-    if (i < -0.5 || i >= (double)t->frames) return -1;
-    int s = (int)llround(i);
-    if (s < 0 || s >= t->frames) return -1;
-    return s;
 }
 
 static void note_block(cap_t *c, const cap_time_t *t) {
@@ -985,7 +983,8 @@ static uint32_t smooth_ring_fill(const cap_t *c) {
     return (uint32_t)((sum + (uint64_t)(c->fill_count / 2)) / (uint64_t)c->fill_count);
 }
 
-static int begin_take(cap_t *c, const cap_time_t *t, int boundary) {
+static int begin_take(cap_t *c, const cap_time_t *t, int wrap_sample, int past_samples,
+                      const char *reason, double ppq_before) {
     int numer = t->numer >= 1 ? t->numer : 4;
     int denom = t->denom >= 1 ? t->denom : 4;
     int bars = atomic_load_explicit(&c->bars, memory_order_relaxed);
@@ -1001,6 +1000,10 @@ static int begin_take(cap_t *c, const cap_time_t *t, int boundary) {
     if (buf_host < 0) buf_host = 0;
     if (buf_host > CAP_SR) buf_host = CAP_SR;
     int total_host = sync_host + buf_host;
+    if (past_samples > 0) {
+        total_host -= past_samples;
+        if (total_host < 0) total_host = 0;
+    }
     c->rec_bpm = t->bpm;
     c->lat_num = numer;
     c->lat_den = denom;
@@ -1018,9 +1021,13 @@ static int begin_take(cap_t *c, const cap_time_t *t, int boundary) {
     atomic_store_explicit(&c->take_abort, 0, memory_order_relaxed);
     c->rec_left = (int)len;
 #ifdef TRIB_CAPTURE_DEBUG
+    snprintf(c->dbg_start_reason, sizeof c->dbg_start_reason, "%s", reason ? reason : "?");
+    c->dbg_ppq_before = ppq_before;
+    c->dbg_ppq_after = t->ppq;
+    c->dbg_wrap_sample = wrap_sample;
     c->dbg_start_ppq = t->ppq;
     c->dbg_start_sample_pos = c->stream_sample_pos;
-    c->dbg_start_boundary = boundary;
+    c->dbg_start_boundary = wrap_sample;
     c->dbg_start_ring_behind = ring_avg;
     c->dbg_start_ring_instant = c->src_ring_behind;
     c->dbg_ring_min = c->src_ring_behind;
@@ -1036,8 +1043,11 @@ static int begin_take(cap_t *c, const cap_time_t *t, int boundary) {
     c->dbg_total_zeros = 0;
     c->dbg_saw_nonzero = 0;
     c->dbg_first_onset_frame = -1;
+#else
+    (void)reason;
+    (void)ppq_before;
 #endif
-    int start = boundary + total_host;
+    int start = wrap_sample + total_host;
     if (start < t->frames) {
         c->skip = start;
         c->keep = t->frames - start;
@@ -1058,6 +1068,8 @@ static int begin_take(cap_t *c, const cap_time_t *t, int boundary) {
 void cap_transport(cap_t *c, const cap_time_t *t) {
     if (!c || !t) return;
     int playing = t->playing && t->bpm > 0.0 && t->ppq >= 0.0 && t->frames > 0;
+    int prev_playing = c->play_active;
+    int play_started = playing && !prev_playing;
     if (t->frames > 0) c->stream_sample_pos += (uint64_t)t->frames;
     if (!playing) {
         c->saw_stopped = 1;
@@ -1081,17 +1093,20 @@ void cap_transport(cap_t *c, const cap_time_t *t) {
         }
 #endif
         if (atomic_exchange_explicit(&c->rearm, 0, memory_order_acq_rel)) {
-            c->last_valid = 0;
             c->wait_audio = !playing ? 1 : 0;
+            if (!playing) c->last_valid = 0;
 #ifdef TRIB_CAPTURE_DEBUG
             c->dbg_pos = 0;
             c->dbg_count = 0;
             c->dbg_tail = 0;
+            c->dbg_armed_wraps = 0;
 #endif
             atomic_store_explicit(&c->mode, ST_ARMED, memory_order_release);
             atomic_store_explicit(&c->status, CAP_ARMED, memory_order_release);
             mode = ST_ARMED;
         } else {
+            if (playing) note_block(c, t);
+            else c->last_valid = 0;
             return;
         }
     }
@@ -1111,6 +1126,9 @@ void cap_transport(cap_t *c, const cap_time_t *t) {
         return;
     }
 
+    int was_valid = c->last_valid;
+    double prev_ppq = c->last_ppq;
+    int prev_frames = c->last_frames;
     if (c->last_valid) {
         double expect = c->last_ppq + (double)c->last_frames * c->last_bpm
                         / (60.0 * (double)CAP_SR);
@@ -1155,9 +1173,35 @@ void cap_transport(cap_t *c, const cap_time_t *t) {
     }
 
     if (mode == ST_ARMED) {
-        if (!c->wait_audio) {
-            int b = boundary_sample(t);
-            if (b >= 0 && !begin_take(c, t, b)) return;
+        /* Only start on real step 1:
+         *  (a) play start from stopped (ppq near sequence start, !was_valid), or
+         *  (b) a loop wrap (backward ppq jump landing near sequence start).
+         * Never start on a bar line computed mid-loop from ppq. */
+        double sample_ppq = t->bpm / (60.0 * (double)CAP_SR);
+        double seq_start = (t->cycle && t->cycle_end > t->cycle_start) ? t->cycle_start : 0.0;
+        int max_f = was_valid && prev_frames > t->frames ? prev_frames : t->frames;
+        double tol = sample_ppq * (double)max_f + 0.05;
+        int back_jump = was_valid && (t->ppq < prev_ppq - sample_ppq);
+#ifdef TRIB_CAPTURE_DEBUG
+        if (back_jump) {
+            int slot = c->dbg_armed_wraps % CAP_DBG_WRAP_N;
+            c->dbg_armed_from[slot] = prev_ppq;
+            c->dbg_armed_to[slot] = t->ppq;
+            c->dbg_armed_wait[slot] = c->wait_audio;
+            c->dbg_armed_wraps++;
+        }
+#endif
+        if (!c->wait_audio && fabs(t->ppq - seq_start) <= tol) {
+            int past = 0;
+            if (t->ppq > seq_start) {
+                past = (int)llround((t->ppq - seq_start) * 60.0 * (double)CAP_SR / t->bpm);
+                if (past < 0) past = 0;
+            }
+            if (back_jump) {
+                if (!begin_take(c, t, 0, past, "wrap", prev_ppq)) return;
+            } else if (play_started) {
+                if (!begin_take(c, t, 0, past, "start", -1.0)) return;
+            }
         }
     } else if (mode == ST_DELAY) {
         if (c->delay_left >= t->frames) {
