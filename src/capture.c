@@ -25,6 +25,7 @@
 #define CAP_PATH 1024
 #define CAP_CB_DEFAULT_SOCK "/run/mpc-ext.sock"
 #define CAP_CB_POS_HIST 8
+#define CAP_CB_FIT_WIN 16
 /* Fixed 2 MB SPSC streaming ring buffer (524,288 stereo int16 frames = 10.9 s at 48 kHz). */
 #define CAP_RING_FRAMES (512u * 1024u)
 #define CAP_RING_MASK (CAP_RING_FRAMES - 1u)
@@ -129,15 +130,15 @@ struct cap {
     int64_t cb_prev_tick;
     double cb_prev_bpm;
     uint32_t cb_prev_epoch;
-    double cb_step1_base_us;
-    double cb_step1_off_sum;
-    double cb_step1_off_sq;
-    double cb_step1_off_min;
-    double cb_step1_off_max;
-    int cb_step1_n;
-    int cb_have_target;
-    double cb_target_step1_us;
-    double cb_target_reason_wrap;
+    uint64_t cb_base_ts_us;
+    double cb_fit_rel[CAP_CB_FIT_WIN];
+    int cb_fit_pos;
+    int cb_fit_n;
+    int cb_stall_count;
+    int cb_wrap_pending;
+    double cb_wrap_target_rel_us;
+    int cb_wrap_reason_wrap;
+    double cb_wrap_ppq_before;
 #ifdef TRIB_CAPTURE_DEBUG
     cap_pos_t dbg_pos_hist[CAP_CB_POS_HIST];
     int dbg_pos_hist_pos;
@@ -271,7 +272,7 @@ static void set_err(cap_t *c, int err) {
     if (c->saw_stopped) c->last_valid = 0;
     c->start_wait_frames = 0;
     c->first_audio_frames = 0;
-    c->cb_have_target = 0;
+    c->cb_wrap_pending = 0;
 #ifdef TRIB_CAPTURE_DEBUG
     if (err != CAP_ERR_MOVE) {
         c->dbg_pos = 0;
@@ -1118,7 +1119,7 @@ int cap_arm(cap_t *c) {
     if (c->saw_stopped) c->last_valid = 0;
     c->start_wait_frames = 0;
     c->first_audio_frames = 0;
-    c->cb_have_target = 0;
+    c->cb_wrap_pending = 0;
 #ifdef TRIB_CAPTURE_DEBUG
     c->dbg_pos = 0;
     c->dbg_count = 0;
@@ -1147,7 +1148,7 @@ void cap_cancel(cap_t *c) {
     if (c->saw_stopped) c->last_valid = 0;
     c->start_wait_frames = 0;
     c->first_audio_frames = 0;
-    c->cb_have_target = 0;
+    c->cb_wrap_pending = 0;
 #ifdef TRIB_CAPTURE_DEBUG
     c->dbg_pos = 0;
     c->dbg_count = 0;
@@ -1364,45 +1365,76 @@ static int begin_take(cap_t *c, const cap_time_t *t, int wrap_sample, int past_s
     return 1;
 }
 
-static void cb_reset_avg(cap_t *c, double step1_us) {
-    c->cb_step1_base_us = step1_us;
-    c->cb_step1_off_sum = 0.0;
-    c->cb_step1_off_sq = 0.0;
-    c->cb_step1_off_min = 0.0;
-    c->cb_step1_off_max = 0.0;
-    c->cb_step1_n = 1;
+static void cb_fit_clear(cap_t *c) {
+    c->cb_base_ts_us = 0;
+    c->cb_fit_pos = 0;
+    c->cb_fit_n = 0;
+    c->cb_stall_count = 0;
+    c->cb_wrap_pending = 0;
 }
 
-static void cb_accum_avg(cap_t *c, double step1_us) {
-    if (c->cb_step1_n < 1) {
-        cb_reset_avg(c, step1_us);
+static double cb_fit_mean_rel(const cap_t *c) {
+    if (c->cb_fit_n < 1) return 0.0;
+    double sum = 0.0;
+    for (int i = 0; i < c->cb_fit_n; i++) sum += c->cb_fit_rel[i];
+    return sum / (double)c->cb_fit_n;
+}
+
+static void cb_fit_reset_one(cap_t *c, uint64_t ts_us, int64_t seq_tick, double us_per_tick) {
+    c->cb_base_ts_us = ts_us;
+    c->cb_fit_rel[0] = -(double)seq_tick * us_per_tick;
+    c->cb_fit_pos = 1 % CAP_CB_FIT_WIN;
+    c->cb_fit_n = 1;
+    c->cb_stall_count = 0;
+}
+
+static void cb_fit_push(cap_t *c, uint64_t ts_us, int64_t seq_tick, double us_per_tick) {
+    if (c->cb_fit_n < 1 || c->cb_base_ts_us == 0) {
+        cb_fit_reset_one(c, ts_us, seq_tick, us_per_tick);
         return;
     }
-    double d = step1_us - c->cb_step1_base_us;
-    c->cb_step1_off_sum += d;
-    c->cb_step1_off_sq += d * d;
-    if (d < c->cb_step1_off_min) c->cb_step1_off_min = d;
-    if (d > c->cb_step1_off_max) c->cb_step1_off_max = d;
-    c->cb_step1_n++;
+    double rel = (double)((int64_t)(ts_us - c->cb_base_ts_us)) - (double)seq_tick * us_per_tick;
+    double mean = cb_fit_mean_rel(c);
+    /* Reject mixing across a jump, stall recovery, or wrap (> 50 ms step-1 shift). */
+    if (fabs(rel - mean) > 50000.0) {
+        cb_fit_reset_one(c, ts_us, seq_tick, us_per_tick);
+        return;
+    }
+    c->cb_fit_rel[c->cb_fit_pos] = rel;
+    c->cb_fit_pos = (c->cb_fit_pos + 1) % CAP_CB_FIT_WIN;
+    if (c->cb_fit_n < CAP_CB_FIT_WIN) c->cb_fit_n++;
+    c->cb_stall_count = 0;
 }
 
-static double cb_mean_step1_us(const cap_t *c) {
-    if (c->cb_step1_n < 1) return 0.0;
-    return c->cb_step1_base_us + c->cb_step1_off_sum / (double)c->cb_step1_n;
+#ifdef TRIB_CAPTURE_DEBUG
+static void cb_fit_stats(const cap_t *c, double *out_min, double *out_max, double *out_rms) {
+    if (c->cb_fit_n < 1) {
+        *out_min = 0.0; *out_max = 0.0; *out_rms = 0.0;
+        return;
+    }
+    double mean = cb_fit_mean_rel(c);
+    double mn = 0.0, mx = 0.0, sq = 0.0;
+    for (int i = 0; i < c->cb_fit_n; i++) {
+        double d = c->cb_fit_rel[i] - mean;
+        if (i == 0 || d < mn) mn = d;
+        if (i == 0 || d > mx) mx = d;
+        sq += d * d;
+    }
+    *out_min = mn;
+    *out_max = mx;
+    *out_rms = sqrt(sq / (double)c->cb_fit_n);
 }
+#endif
 
 static void cap_transport_cb(cap_t *c, const cap_time_t *t, const cap_pos_t *pos) {
     uint64_t block_ts = t->block_ts_us ? t->block_ts_us : cap_monotonic_us();
     int playing = pos->playing && pos->bpm > 0.0 && t->frames > 0;
-    int prev_playing = c->play_active;
-    int play_started = playing && !prev_playing;
 
     if (t->frames > 0) c->stream_sample_pos += (uint64_t)t->frames;
     if (!playing) {
         c->saw_stopped = 1;
         c->play_active = 0;
-        c->cb_step1_n = 0;
-        c->cb_have_target = 0;
+        cb_fit_clear(c);
     } else {
         c->saw_stopped = 0;
         if (!c->play_active) {
@@ -1411,9 +1443,11 @@ static void cap_transport_cb(cap_t *c, const cap_time_t *t, const cap_pos_t *pos
         }
     }
 
+    int mode = atomic_load_explicit(&c->mode, memory_order_acquire);
     int is_new_pos = (pos->ts_us != 0 && pos->ts_us != c->cb_last_ts_us);
-    int wrapped = 0;
     if (is_new_pos) {
+        uint64_t prev_ts = c->cb_last_ts_us;
+        int64_t prev_tick = c->cb_prev_tick;
         c->cb_last_ts_us = pos->ts_us;
 #ifdef TRIB_CAPTURE_DEBUG
         c->dbg_pos_hist[c->dbg_pos_hist_pos] = *pos;
@@ -1422,16 +1456,35 @@ static void cap_transport_cb(cap_t *c, const cap_time_t *t, const cap_pos_t *pos
 #endif
         if (playing && pos->bpm > 0.0) {
             double us_per_tick = 60000000.0 / (pos->bpm * 960.0);
-            double cur_step1 = (double)pos->ts_us - (double)pos->seq_tick * us_per_tick;
             int tempo_changed = c->cb_prev_bpm > 0.0 && fabs(pos->bpm - c->cb_prev_bpm) > 0.05;
             int epoch_changed = c->cb_prev_epoch != 0 && pos->epoch != c->cb_prev_epoch;
             if (!c->cb_prev_playing || tempo_changed || epoch_changed) {
-                cb_reset_avg(c, cur_step1);
-            } else if (pos->seq_tick < c->cb_prev_tick) {
-                wrapped = 1;
-                cb_reset_avg(c, cur_step1);
+                /* Wait for seq_tick to actually advance before locking step 1 so
+                 * count-in / stationary seq_tick == 0 plateaus never poison the fit. */
+                cb_fit_clear(c);
+            } else if (pos->seq_tick < prev_tick) {
+                /* Real wrap back to sequence start (seq_tick -> ~0). */
+                cb_fit_reset_one(c, pos->ts_us, pos->seq_tick, us_per_tick);
+                if (mode == ST_ARMED && !c->wait_audio) {
+                    c->cb_wrap_pending = 1;
+                    c->cb_wrap_target_rel_us = c->cb_fit_rel[0];
+                    c->cb_wrap_reason_wrap = 1;
+                    c->cb_wrap_ppq_before = (double)prev_tick / 960.0;
+                }
+            } else if (pos->seq_tick > prev_tick) {
+                /* Advancing seq_tick: verify rate consistency before updating window. */
+                int sane = 1;
+                if (prev_ts != 0 && pos->ts_us > prev_ts) {
+                    double dt_us = (double)(pos->ts_us - prev_ts);
+                    double dtick_us = (double)(pos->seq_tick - prev_tick) * us_per_tick;
+                    if (dt_us > 1000.0 && fabs(dtick_us - dt_us) > dt_us * 0.5 + 30000.0)
+                        sane = 0;
+                }
+                if (sane) cb_fit_push(c, pos->ts_us, pos->seq_tick, us_per_tick);
+                else cb_fit_reset_one(c, pos->ts_us, pos->seq_tick, us_per_tick);
             } else {
-                cb_accum_avg(c, cur_step1);
+                /* Stationary seq_tick (e.g. count-in or duplicate UI frame): never mix into fit. */
+                if (++c->cb_stall_count >= 3) cb_fit_clear(c);
             }
             c->cb_prev_tick = pos->seq_tick;
             c->cb_prev_bpm = pos->bpm;
@@ -1440,14 +1493,13 @@ static void cap_transport_cb(cap_t *c, const cap_time_t *t, const cap_pos_t *pos
         c->cb_prev_playing = playing;
     }
 
-    int mode = atomic_load_explicit(&c->mode, memory_order_acquire);
     c->skip = 0;
     c->keep = 0;
     if (mode == ST_SAVING) return;
     if (mode == ST_IDLE) {
         if (atomic_exchange_explicit(&c->rearm, 0, memory_order_acq_rel)) {
             c->wait_audio = !playing ? 1 : 0;
-            c->cb_have_target = 0;
+            c->cb_wrap_pending = 0;
             atomic_store_explicit(&c->mode, ST_ARMED, memory_order_release);
             atomic_store_explicit(&c->status, CAP_ARMED, memory_order_release);
             mode = ST_ARMED;
@@ -1461,7 +1513,7 @@ static void cap_transport_cb(cap_t *c, const cap_time_t *t, const cap_pos_t *pos
         if (mode == ST_DELAY || mode == ST_REC) set_err(c, CAP_ERR_STOP);
         else {
             c->wait_audio = 1;
-            c->cb_have_target = 0;
+            c->cb_wrap_pending = 0;
             c->start_wait_frames = 0;
             c->first_audio_frames = 0;
         }
@@ -1481,71 +1533,64 @@ static void cap_transport_cb(cap_t *c, const cap_time_t *t, const cap_pos_t *pos
         }
     }
 
-    if (mode == ST_ARMED) {
-        if (c->cb_step1_n >= 1 && pos->bpm > 0.0) {
+    if (mode == ST_ARMED && !c->wait_audio && c->cb_base_ts_us != 0 && pos->bpm > 0.0) {
+        double block_dur_us = (double)t->frames * 1000000.0 / (double)CAP_SR;
+        double block_rel_us = (double)((int64_t)(block_ts - c->cb_base_ts_us));
+        int fire = 0;
+        double target_rel_us = 0.0;
+        int reason_wrap = 1;
+        double ppq_before = (double)pos->seq_tick / 960.0;
+
+        if (c->cb_wrap_pending) {
+            target_rel_us = c->cb_wrap_target_rel_us;
+            reason_wrap = c->cb_wrap_reason_wrap;
+            ppq_before = c->cb_wrap_ppq_before;
+            fire = 1;
+        } else if (c->cb_fit_n >= 2 && pos->seq_len > 0) {
             double us_per_tick = 60000000.0 / (pos->bpm * 960.0);
-            double mean_step1 = cb_mean_step1_us(c);
-            double loop_us = pos->seq_len > 0 ? (double)pos->seq_len * us_per_tick : 0.0;
-            if (play_started && !c->wait_audio) {
-                c->cb_target_step1_us = mean_step1;
-                c->cb_target_reason_wrap = 0;
-                c->cb_have_target = 1;
-            } else if (wrapped && c->cb_have_target) {
-                /* Keep our pre-wrap averaged target if it's within 20 ms of the
-                 * newly observed wrap; otherwise snap to the new step 1. */
-                if (fabs(c->cb_target_step1_us - mean_step1) > 20000.0)
-                    c->cb_target_step1_us = mean_step1;
-                c->cb_target_reason_wrap = 1;
-            } else if (!c->cb_have_target && loop_us > 0.0) {
-                c->cb_target_step1_us = mean_step1 + loop_us;
-                c->cb_target_reason_wrap = 1;
-                c->cb_have_target = 1;
-            } else if (c->cb_have_target && c->cb_target_reason_wrap && loop_us > 0.0 && !wrapped) {
-                /* Refine target with each new POS sample before the wrap. */
-                double refined = mean_step1 + loop_us;
-                if (fabs(refined - c->cb_target_step1_us) < 20000.0)
-                    c->cb_target_step1_us = refined;
+            double loop_us = (double)pos->seq_len * us_per_tick;
+            double rem_ticks_us = (double)(pos->seq_len - pos->seq_tick) * us_per_tick;
+            /* Only extrapolate to the loop wrap when POS is actually in the final
+             * 250 ms before seq_len -> 0; never fire mid-loop (e.g. bar 2 of 2). */
+            if (pos->seq_tick >= 0 && rem_ticks_us <= 250000.0) {
+                double mean_rel = cb_fit_mean_rel(c);
+                double next_wrap_rel = mean_rel + loop_us;
+                double delta_us = next_wrap_rel - block_rel_us;
+                if (delta_us <= block_dur_us && delta_us >= -250000.0) {
+                    target_rel_us = next_wrap_rel;
+                    reason_wrap = 1;
+                    ppq_before = (double)pos->seq_tick / 960.0;
+                    fire = 1;
+                }
             }
         }
-        if (!c->wait_audio && c->cb_have_target) {
-            double block_dur_us = (double)t->frames * 1000000.0 / (double)CAP_SR;
-            double delta_us = c->cb_target_step1_us - (double)block_ts;
-            if (delta_us <= block_dur_us) {
-                int boundary_offset = (int)llround(delta_us * (double)CAP_SR / 1000000.0);
-                cap_time_t ct = *t;
-                ct.bpm = pos->bpm;
-                ct.numer = numer;
-                ct.denom = denom;
-                ct.ppq = (double)pos->seq_tick / 960.0;
+
+        if (fire) {
+            double delta_us = target_rel_us - block_rel_us;
+            int boundary_offset = (int)llround(delta_us * (double)CAP_SR / 1000000.0);
+            cap_time_t ct = *t;
+            ct.bpm = pos->bpm;
+            ct.numer = numer;
+            ct.denom = denom;
+            ct.ppq = (double)pos->seq_tick / 960.0;
 #ifdef TRIB_CAPTURE_DEBUG
-                c->dbg_use_cb = 1;
-                c->dbg_step1_us = c->cb_target_step1_us;
-                c->dbg_block_ts_us = block_ts;
-                c->dbg_jitter_n = c->cb_step1_n;
-                if (c->cb_step1_n > 0) {
-                    double mean_off = c->cb_step1_off_sum / (double)c->cb_step1_n;
-                    double var = c->cb_step1_off_sq / (double)c->cb_step1_n - mean_off * mean_off;
-                    c->dbg_jitter_min_us = c->cb_step1_off_min - mean_off;
-                    c->dbg_jitter_max_us = c->cb_step1_off_max - mean_off;
-                    c->dbg_jitter_rms_us = var > 0.0 ? sqrt(var) : 0.0;
-                } else {
-                    c->dbg_jitter_min_us = 0.0;
-                    c->dbg_jitter_max_us = 0.0;
-                    c->dbg_jitter_rms_us = 0.0;
-                }
-                int np = c->dbg_pos_hist_n;
-                if (np > CAP_CB_POS_HIST) np = CAP_CB_POS_HIST;
-                int pstart = (c->dbg_pos_hist_pos - np + CAP_CB_POS_HIST) % CAP_CB_POS_HIST;
-                for (int i = 0; i < np; i++)
-                    c->dbg_pos_snap[i] = c->dbg_pos_hist[(pstart + i) % CAP_CB_POS_HIST];
-                c->dbg_pos_snap_n = np;
+            c->dbg_use_cb = 1;
+            c->dbg_step1_us = (double)c->cb_base_ts_us + target_rel_us;
+            c->dbg_block_ts_us = block_ts;
+            c->dbg_jitter_n = c->cb_fit_n;
+            cb_fit_stats(c, &c->dbg_jitter_min_us, &c->dbg_jitter_max_us, &c->dbg_jitter_rms_us);
+            int np = c->dbg_pos_hist_n;
+            if (np > CAP_CB_POS_HIST) np = CAP_CB_POS_HIST;
+            int pstart = (c->dbg_pos_hist_pos - np + CAP_CB_POS_HIST) % CAP_CB_POS_HIST;
+            for (int i = 0; i < np; i++)
+                c->dbg_pos_snap[i] = c->dbg_pos_hist[(pstart + i) % CAP_CB_POS_HIST];
+            c->dbg_pos_snap_n = np;
 #endif
-                c->cb_have_target = 0;
-                if (!begin_take(c, &ct, boundary_offset, 0,
-                                c->cb_target_reason_wrap ? "wrap" : "start",
-                                (double)c->cb_prev_tick / 960.0))
-                    return;
-            }
+            c->cb_wrap_pending = 0;
+            if (!begin_take(c, &ct, boundary_offset, 0,
+                            reason_wrap ? "wrap" : "start",
+                            ppq_before))
+                return;
         }
     } else if (mode == ST_DELAY) {
         if (c->delay_left >= t->frames) {

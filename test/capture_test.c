@@ -1225,8 +1225,117 @@ int main(void) {
     }
 
     {
+        /* Regression for MPC One hardware trace (50 ms POS polling, ts_us ~1.09e10,
+         * 2-bar seq_len=7680 at 120 BPM, 2 s stationary seq_tick=0 plateau before
+         * advancing ticks 0..3126..3794..7680, plus variable USB ring delay 10.96 ms
+         * and 28.35 ms). Must NOT fire mid-loop at bar 2 (tick ~3840); must lock
+         * onto the real wrap (7680->0) and land click 0 within 1 ms (<= 44 frames). */
+        const double usb_ms_cases[2] = { 10.96, 28.35 };
+        const int arm_at_block[2] = { 10, 620 }; /* 10 = during plateau, 620 = mid-loop (~tick 3126) */
+        int all_ok = 1;
+        for (int ci = 0; ci < 2; ci++) {
+            cap_t *c = cap_create(NULL);
+            cap_set_cb_socket(c, NULL);
+            cap_set_override(c, dir);
+            cap_set_tag(c, "DN2");
+            cap_set_len_index(c, 1); /* 2 bars */
+            int sync_ms = 100;
+            cap_set_sync_ms(c, sync_ms);
+            uint32_t ring_fill = (uint32_t)llround(usb_ms_cases[ci] * (double)CAP_SR / 1000.0);
+            int total_delay = cap_sync_frames(sync_ms, CAP_SR) + (int)ring_fill;
+            const uint64_t t0_us = 10914153853ULL; /* ~1.09e10 like real MPC One uptime */
+            const uint64_t plateau_us = 2000000ULL; /* 2.0 s stationary seq_tick == 0 */
+            const uint64_t loop_us = 4000000ULL;    /* 2 bars at 120 BPM */
+            const double us_per_tick = 60000000.0 / (120.0 * 960.0);
+            uint64_t next_poll_us = t0_us;
+            uint32_t rng = 0x12345678u + (uint32_t)ci * 997u;
+            int k = 0, armed = 0, st = CAP_IDLE;
+            int started_early = 0;
+            for (int b = 0; b < 5000; b++) {
+                st = cap_code(c);
+                if (st == CAP_SAVED || st == CAP_ERROR || st == CAP_CANCELLED) break;
+                if (st == CAP_RECORDING && !cap_arm_on(c)) break;
+                uint64_t blk_us = t0_us + (uint64_t)llround((double)k * 1000000.0 / (double)CAP_SR);
+                /* Poll POS every ~50 ms (matching MPC UI thread drain rate) with +-2 ms jitter. */
+                if (blk_us >= next_poll_us) {
+                    rng = rng * 1664525u + 1013904223u;
+                    int jit_us = (int)((rng >> 8) % 4001u) - 2000; /* -2..+2 ms */
+                    cap_pos_t pos;
+                    memset(&pos, 0, sizeof pos);
+                    pos.playing = 1;
+                    pos.bpm = 120.0;
+                    pos.numer = 4;
+                    pos.denom = 4;
+                    pos.seq_len = 7680;
+                    if (blk_us < t0_us + plateau_us) {
+                        pos.seq_tick = 0;
+                    } else {
+                        uint64_t in_loop = (blk_us - (t0_us + plateau_us)) % loop_us;
+                        pos.seq_tick = (int64_t)llround((double)in_loop / us_per_tick) % 7680;
+                    }
+                    pos.ts_us = (uint64_t)((int64_t)blk_us + jit_us);
+                    pos.epoch = 1;
+                    cap_push_pos(c, &pos);
+                    next_poll_us += 50000ULL;
+                }
+                if (!armed && b == arm_at_block[ci]) {
+                    if (cap_arm(c) != 1) all_ok = 0;
+                    armed = 1;
+                }
+                /* Step-1 clicks occur at real sequence wraps: t0 + plateau + m * loop + total_delay.
+                 * In frames: 88200 (2.0 s plateau) + m * 176400 + total_delay. */
+                int16_t buf[512];
+                for (int i = 0; i < 256; i++) {
+                    int rel = (k + i) - 88200 - total_delay;
+                    int hit = 0;
+                    if (rel >= 0) {
+                        int m = rel % 176400;
+                        if (m < 4) hit = 1;
+                    }
+                    int16_t s = hit ? 12000 : 10;
+                    buf[i * 2] = s;
+                    buf[i * 2 + 1] = (int16_t)(-s / 2);
+                }
+                cap_time_t t;
+                memset(&t, 0, sizeof t);
+                t.ppq = 0.0; t.bpm = 120.0; t.numer = 4; t.denom = 4;
+                t.bar_start = -1.0; t.playing = 1; t.frames = 256;
+                t.block_ts_us = blk_us;
+                cap_transport(c, &t);
+                /* Must NOT start before the real wrap at t0 + plateau_us + loop_us (6.0 s = k 264600). */
+                if (cap_code(c) == CAP_RECORDING && blk_us < t0_us + plateau_us + loop_us - 10000ULL)
+                    started_early = 1;
+                cap_note_source(c, buf, 256, ring_fill);
+                int skip = 0, keep = 0;
+                cap_take_span(c, 256, &skip, &keep);
+                if (keep > 0) cap_write(c, buf + (size_t)skip * 2, keep);
+                k += 256;
+            }
+            st = cap_wait(c, 4000);
+            int16_t *lr = NULL;
+            int n = 0;
+            int want = (int)cap_length_frames(2, 4, 4, 120.0);
+            int first_click = -1;
+            if (st == CAP_SAVED && read_wav(cap_last_file(c), &lr, &n) == 0 && n == want) {
+                for (int i = 0; i < n && i < 400; i++)
+                    if (lr[i * 2] >= 10000) { first_click = i; break; }
+                if (first_click < 0) {
+                    for (int i = n - 44; i < n; i++)
+                        if (lr[i * 2] >= 10000) { first_click = n - i; break; }
+                }
+            }
+            if (started_early || st != CAP_SAVED || n != want || first_click < 0 || first_click > 44)
+                all_ok = 0;
+            free(lr);
+            cap_destroy(c);
+        }
+        check(all_ok,
+              "50 ms POS trace with 2 s tick=0 plateau & 10.96/28.35 ms USB delay starts on 7680->0 wrap within 1 ms");
+    }
+
+    {
         /* Real temporary Unix domain socket speaking Clip Bridge Protocol v2 POS reply. */
-        char sock_path[128];
+        char sock_path[96];
         snprintf(sock_path, sizeof sock_path, "%s/cb.sock", dir);
         unlink(sock_path);
         int srv = socket(AF_UNIX, SOCK_STREAM, 0);
