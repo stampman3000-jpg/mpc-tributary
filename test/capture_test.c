@@ -511,19 +511,18 @@ int main(void) {
         cap_cancel(c);
         cap_destroy(c);
 
-        /* A backward jump from a 16th note before the bar line must still abort. */
+        /* A backward jump landing mid-bar (13.5 -> 6.2) must still abort. */
         c = fresh(dir, 0, 0);
         cap_arm(c);
-        feed(c, 0.0, 120.0, 4, 4, -1, 1, 0, 0, 0, 128, 0, tone);
-        feed(c, 0.75, 120.0, 4, 4, -1, 1, 0, 0, 0, 128, 128, tone);
-        feed(c, 1.50, 120.0, 4, 4, -1, 1, 0, 0, 0, 128, 256, tone);
-        feed(c, 2.25, 120.0, 4, 4, -1, 1, 0, 0, 0, 128, 384, tone);
-        feed(c, 3.00, 120.0, 4, 4, -1, 1, 0, 0, 0, 128, 512, tone);
-        feed(c, 3.75, 120.0, 4, 4, -1, 1, 0, 0, 0, 128, 640, tone);
-        feed(c, 0.0, 120.0, 4, 4, -1, 1, 0, 0, 0, 128, 768, tone);
+        {
+            double ppq = 12.0;
+            for (int step = 0; step < 3; step++, ppq += 0.75)
+                feed(c, ppq, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, step * 256, tone);
+            feed(c, 6.2, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, 3 * 256, tone);
+        }
         cap_status(c, status, sizeof status);
         check(!strcmp(status, "Error: transport moved"),
-              "a backward jump from a 16th before the bar still aborts");
+              "a backward jump landing mid-bar (13.5 -> 6.2) still aborts");
         cap_wait(c, 4000);
         {
             char dbg_path[1024];
@@ -537,7 +536,7 @@ int main(void) {
                 dbg_buf[got] = '\0';
                 fclose(f);
             }
-            check(f != NULL && strstr(dbg_buf, "CAP_ERR_MOVE") && strstr(dbg_buf, "3.750000"),
+            check(f != NULL && strstr(dbg_buf, "CAP_ERR_MOVE") && strstr(dbg_buf, "6.200000"),
                   "transport moved writes capture-debug.txt when TRIB_CAPTURE_DEBUG is enabled");
 #else
             check(access(dbg_path, F_OK) != 0,
@@ -545,6 +544,73 @@ int main(void) {
 #endif
         }
         cap_destroy(c);
+
+        /* A forward jump to another bar (0.0 -> 4.0) must still abort. */
+        c = fresh(dir, 0, 0);
+        cap_arm(c);
+        feed(c, 0.0, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, 0, tone);
+        feed(c, 4.0, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, 256, tone);
+        cap_status(c, status, sizeof status);
+        check(!strcmp(status, "Error: transport moved"),
+              "a forward jump to another bar still aborts");
+        cap_destroy(c);
+    }
+
+    {
+        /* Exact MPC One early-wrap traces (cyc=0, 120 BPM, 256-frame blocks, 44.1 kHz):
+         *  1) 7-bar loop wrapping at 27.122902 -> 0.000000 -> 0.005215
+         *  2) 2-bar loop wrapping at 7.132290 -> 0.000000
+         * Recorded at 1, 4, 7, and 8 bars with continuous audio and exact lengths. */
+        int bar_indices[4] = { 0, 3, 6, 7 };
+        int bar_counts[4]  = { 1, 4, 7, 8 };
+        double wrap_at[2]  = { 27.122902, 7.132290 };
+        double first_after[2] = { 0.005215, 0.011610 };
+        const char *trace_name[2] = { "7-bar MPC trace (27.12 -> 0)", "2-bar MPC trace (7.13 -> 0)" };
+
+        for (int ti = 0; ti < 2; ti++) {
+            for (int bi = 0; bi < 4; bi++) {
+                cap_t *c = fresh(dir, bar_indices[bi], 0);
+                double ppq = 0.0;
+                int k = 0;
+                int just_wrapped = 0;
+                int st = CAP_IDLE;
+                char what[128];
+                cap_arm(c);
+                for (int n = 0; n < 20000; n++) {
+                    st = cap_code(c);
+                    if (st == CAP_SAVED || st == CAP_ERROR || st == CAP_CANCELLED) break;
+                    if (st == CAP_RECORDING && !cap_arm_on(c)) break;
+                    feed(c, ppq, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, k, tone);
+                    k += 256;
+                    if (just_wrapped) {
+                        ppq = first_after[ti];
+                        just_wrapped = 0;
+                    } else if (ppq >= wrap_at[ti]) {
+                        ppq = 0.0;
+                        just_wrapped = 1;
+                    } else {
+                        ppq = step_ppq(ppq, 120.0, 256);
+                        if (ppq > wrap_at[ti]) ppq = wrap_at[ti];
+                    }
+                    if ((n & 127) == 127) usleep(2000);
+                }
+                st = cap_wait(c, 4000);
+                snprintf(what, sizeof what, "%s saves at %d bar%s",
+                         trace_name[ti], bar_counts[bi], bar_counts[bi] == 1 ? "" : "s");
+                check(st == CAP_SAVED, what);
+                if (st == CAP_SAVED) {
+                    int16_t *lr = NULL;
+                    int n = 0;
+                    int want = (int)cap_length_frames(bar_counts[bi], 4, 4, 120.0);
+                    snprintf(what, sizeof what, "%s at %d bar%s is continuous and exact (%d frames)",
+                             trace_name[ti], bar_counts[bi], bar_counts[bi] == 1 ? "" : "s", want);
+                    check(read_wav(cap_last_file(c), &lr, &n) == 0 && n == want
+                          && lr[0] == tone(0) && lr[(n - 1) * 2] == tone(n - 1), what);
+                    free(lr);
+                }
+                cap_destroy(c);
+            }
+        }
     }
 
     {
