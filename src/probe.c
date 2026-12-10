@@ -1945,7 +1945,7 @@ static void set_param(void *inst, const char *key, const char *val) {
         atomic_store_explicit(&P->level, g, memory_order_relaxed);
     } else if (!strcmp(key, "cap_len")) {
         if (P->cap) {
-            int idx = (int)atof(val);
+            int idx = (int)llround(atof(val));
             if (!P->switches_live && P->cap_len_owned) {
                 /* Keep the exact bars restored from the T2 chunk. */
             } else if (!P->switches_live && P->legacy_bars_pending) {

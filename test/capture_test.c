@@ -141,10 +141,38 @@ int main(void) {
         check(cap_bars(c) == 4 && cap_len_index(c) == 3, "bars defaults to 4 (index 3)");
         for (int i = 0; i < CAP_BAR_COUNT; i++) {
             int got_idx = cap_set_len_index(c, i);
-            if (got_idx != i || cap_bars(c) != want[i] || cap_bars_for_index(i) != want[i])
+            double norm = cap_len_index_to_norm(i);
+            char num_s[16];
+            snprintf(num_s, sizeof num_s, "%d", want[i]);
+            if (got_idx != i || cap_bars(c) != want[i] || cap_bars_for_index(i) != want[i]
+                || strcmp(cap_len_label(i), num_s) != 0
+                || cap_norm_to_len_index(norm) != i)
+                order_ok = 0;
+            /* Float values near step edges (MPC sends floats that aren't exact multiples of 1/11). */
+            if (cap_norm_to_len_index(norm - 0.04) != i && i > 0) order_ok = 0;
+            if (cap_norm_to_len_index(norm + 0.04) != i && i < CAP_BAR_COUNT - 1) order_ok = 0;
+            if (cap_norm_to_len_index(norm - 1e-4) != i) order_ok = 0;
+            if (cap_norm_to_len_index(norm + 1e-4) != i) order_ok = 0;
+            if (i > 0 && cap_norm_to_len_index(norm - (0.5 / (double)(CAP_BAR_COUNT - 1)) - 1e-4) != i - 1)
+                order_ok = 0;
+            if (i < CAP_BAR_COUNT - 1 && cap_norm_to_len_index(norm + (0.5 / (double)(CAP_BAR_COUNT - 1)) + 1e-4) != i + 1)
                 order_ok = 0;
         }
-        check(order_ok, "bars steps through 1,2,3,4,5,6,7,8,16,32,64,128 in exact order");
+        check(order_ok, "bars steps through 1,2,3,4,5,6,7,8,16,32,64,128 with exact labels and edge rounding");
+        /* Recording at Bars=6 (index 5) must record exactly 6 bars, not 7. */
+        {
+            cap_t *c6 = fresh(dir, 5, 0);
+            int16_t *lr = NULL;
+            int n = 0;
+            cap_arm(c6);
+            int st = run(c6, 0.0, 240.0, 4, 4, -1, 0, 0, 0, 128, tone);
+            int want_n = (int)cap_length_frames(6, 4, 4, 240.0);
+            check(st == CAP_SAVED && strstr(cap_last_file(c6), "_6bars_") != NULL
+                  && read_wav(cap_last_file(c6), &lr, &n) == 0 && n == want_n,
+                  "Bars=6 (index 5) records and names exactly 6 bars");
+            free(lr);
+            cap_destroy(c6);
+        }
         check(cap_set_len_index(c, -1) == 0 && cap_bars(c) == 1, "negative bars index clamps to 1");
         check(cap_set_len_index(c, 99) == CAP_BAR_COUNT - 1 && cap_bars(c) == 128,
               "high bars index clamps to 128");

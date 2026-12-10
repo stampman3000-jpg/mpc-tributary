@@ -129,6 +129,30 @@ int cap_bars_for_index(int index) {
     return bars_of(index);
 }
 
+const char *cap_len_label(int index) {
+    static const char *const k_labels[CAP_BAR_COUNT] = {
+        "1", "2", "3", "4", "5", "6", "7", "8", "16", "32", "64", "128"
+    };
+    if (index < 0) index = 0;
+    if (index >= CAP_BAR_COUNT) index = CAP_BAR_COUNT - 1;
+    return k_labels[index];
+}
+
+int cap_norm_to_len_index(double norm) {
+    if (norm <= 0.0) return 0;
+    if (norm >= 1.0) return CAP_BAR_COUNT - 1;
+    int idx = (int)llround(norm * (double)(CAP_BAR_COUNT - 1));
+    if (idx < 0) idx = 0;
+    if (idx >= CAP_BAR_COUNT) idx = CAP_BAR_COUNT - 1;
+    return idx;
+}
+
+double cap_len_index_to_norm(int index) {
+    if (index < 0) index = 0;
+    if (index >= CAP_BAR_COUNT) index = CAP_BAR_COUNT - 1;
+    return (double)index / (double)(CAP_BAR_COUNT - 1);
+}
+
 int cap_legacy_len_index(int old_index) {
     static const int map[5] = { 0, 1, 3, 7, 8 }; /* 1, 2, 4, 8, 16 bars */
     if (old_index < 0) old_index = 0;

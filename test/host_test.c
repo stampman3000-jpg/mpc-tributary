@@ -651,6 +651,27 @@ int main(void) {
               "a damaged T1 chunk is refused whole");
         e->destroy(stub);
     }
+    {
+        /* Sweep all 12 Bars entries through set_param -> get_param -> state save -> reload. */
+        int ok = 1;
+        for (int idx = 0; idx < CAP_BAR_COUNT; idx++) {
+            void *a = e->create(NULL);
+            void *b = e->create(NULL);
+            char set_s[16], got_s[16], st_buf[64], rel_s[16];
+            snprintf(set_s, sizeof set_s, "%d", idx);
+            e->set_param(a, "cap_len", set_s);
+            e->get_param(a, "cap_len", got_s, sizeof got_s);
+            e->get_param(a, "state", st_buf, sizeof st_buf);
+            e->set_param(b, "state", st_buf);
+            /* Simulate host replaying default cap_len after chunk restore. */
+            e->set_param(b, "cap_len", "3");
+            e->get_param(b, "cap_len", rel_s, sizeof rel_s);
+            if (strcmp(got_s, set_s) != 0 || strcmp(rel_s, set_s) != 0) ok = 0;
+            e->destroy(a);
+            e->destroy(b);
+        }
+        check(ok, "all 12 Bars steps round-trip through cap_len and state save/reload");
+    }
 
     e->destroy(inst);
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");
