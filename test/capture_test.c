@@ -558,16 +558,21 @@ int main(void) {
 
     {
         /* Exact MPC One early-wrap traces (cyc=0, 120 BPM, 256-frame blocks, 44.1 kHz):
-         *  1) 7-bar loop wrapping at 27.122902 -> 0.000000 -> 0.005215
-         *  2) 2-bar loop wrapping at 7.132290 -> 0.000000
+         *  1) 1-bar loop wrapping at 2.595828 -> 0.000000 -> 0.004172 (~1.39 beats early)
+         *  2) 7-bar loop wrapping at 27.122902 -> 0.000000 -> 0.005215 (~0.87 beats early)
+         *  3) 2-bar loop wrapping at 7.132290 -> 0.000000 (~0.86 beats early)
          * Recorded at 1, 4, 7, and 8 bars with continuous audio and exact lengths. */
         int bar_indices[4] = { 0, 3, 6, 7 };
         int bar_counts[4]  = { 1, 4, 7, 8 };
-        double wrap_at[2]  = { 27.122902, 7.132290 };
-        double first_after[2] = { 0.005215, 0.011610 };
-        const char *trace_name[2] = { "7-bar MPC trace (27.12 -> 0)", "2-bar MPC trace (7.13 -> 0)" };
+        double wrap_at[3]     = { 2.595828, 27.122902, 7.132290 };
+        double first_after[3] = { 0.004172, 0.005215, 0.011610 };
+        const char *trace_name[3] = {
+            "1-bar MPC trace (2.60 -> 0)",
+            "7-bar MPC trace (27.12 -> 0)",
+            "2-bar MPC trace (7.13 -> 0)"
+        };
 
-        for (int ti = 0; ti < 2; ti++) {
+        for (int ti = 0; ti < 3; ti++) {
             for (int bi = 0; bi < 4; bi++) {
                 cap_t *c = fresh(dir, bar_indices[bi], 0);
                 double ppq = 0.0;
@@ -611,6 +616,81 @@ int main(void) {
                 cap_destroy(c);
             }
         }
+    }
+
+    {
+        /* Arming just before an early wrap (2.584354 -> 2.595828 -> 0.0 -> 0.004172)
+         * starts cleanly on the 0.0 block with zero lost or duplicated samples. */
+        cap_t *c = fresh(dir, 0, 0);
+        int16_t *lr = NULL;
+        int n = 0;
+        int k = 0;
+        int st = CAP_IDLE;
+        cap_arm(c);
+        feed(c, 2.584354, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, k, tone); k += 256;
+        feed(c, 2.595828, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, k, tone); k += 256;
+        check(cap_code(c) == CAP_ARMED, "still armed right before an early wrap");
+        int take_start = k;
+        feed(c, 0.000000, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, k, tone); k += 256;
+        check(cap_code(c) == CAP_RECORDING, "early wrap to 0.0 starts the armed take cleanly");
+        double ppq = 0.004172;
+        for (int b = 0; b < 5000; b++) {
+            st = cap_code(c);
+            if (st == CAP_SAVED || st == CAP_ERROR || st == CAP_CANCELLED) break;
+            if (st == CAP_RECORDING && !cap_arm_on(c)) break;
+            feed(c, ppq, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, k, tone);
+            k += 256;
+            ppq = step_ppq(ppq, 120.0, 256);
+            if (ppq >= 2.595828) ppq = 0.0;
+        }
+        st = cap_wait(c, 4000);
+        int want = (int)cap_length_frames(1, 4, 4, 120.0);
+        check(st == CAP_SAVED && read_wav(cap_last_file(c), &lr, &n) == 0 && n == want
+              && lr[0] == tone(take_start) && lr[(n - 1) * 2] == tone(take_start + n - 1),
+              "arming before an early wrap records exact continuous samples from 0.0");
+        free(lr);
+        cap_destroy(c);
+    }
+
+    {
+        /* Randomised early-wrap test: wrap departures anywhere from 0.1 to 3.9
+         * beats early in both a 1-bar (4-beat) and 4-bar (16-beat) loop. */
+        uint32_t rng = 0x12345678u;
+        double loop_lens[2] = { 4.0, 16.0 };
+        int ok = 1;
+        for (int li = 0; li < 2; li++) {
+            double loop_len = loop_lens[li];
+            for (int trial = 0; trial < 12; trial++) {
+                rng = rng * 1664525u + 1013904223u;
+                double early = 0.1 + 3.8 * ((double)(rng >> 8) / (double)0x1000000u);
+                double wrap_pos = loop_len - early;
+                cap_t *c = fresh(dir, 3, 0); /* 4-bar take */
+                double ppq = 0.0;
+                int k = 0;
+                int st = CAP_IDLE;
+                int16_t *lr = NULL;
+                int n = 0;
+                int want = (int)cap_length_frames(4, 4, 4, 120.0);
+                cap_arm(c);
+                for (int step = 0; step < 10000; step++) {
+                    st = cap_code(c);
+                    if (st == CAP_SAVED || st == CAP_ERROR || st == CAP_CANCELLED) break;
+                    if (st == CAP_RECORDING && !cap_arm_on(c)) break;
+                    feed(c, ppq, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, k, tone);
+                    k += 256;
+                    ppq = step_ppq(ppq, 120.0, 256);
+                    if (ppq >= wrap_pos) ppq = 0.0;
+                }
+                st = cap_wait(c, 4000);
+                if (st != CAP_SAVED || read_wav(cap_last_file(c), &lr, &n) != 0
+                    || n != want || lr[0] != tone(0) || lr[(n - 1) * 2] != tone(n - 1)) {
+                    ok = 0;
+                }
+                free(lr);
+                cap_destroy(c);
+            }
+        }
+        check(ok, "random early wraps (0.1..3.9 beats early) in 1-bar and 4-bar loops never error");
     }
 
     {

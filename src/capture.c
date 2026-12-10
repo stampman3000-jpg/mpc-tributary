@@ -830,19 +830,14 @@ static int is_wrap(const cap_t *c, const cap_time_t *t, double hop) {
     int numer = t->numer >= 1 ? t->numer : 4;
     int denom = t->denom >= 1 ? t->denom : 4;
     double bar = (double)numer * 4.0 / (double)denom;
-    if (hop > -bar * 0.5) return 0;
     /* The next block can start up to one block past the bar it wrapped to.
      * On MPC One hardware, a looping sequence with no cycle flags can wrap
-     * back to a bar line (e.g. 0.0) up to ~1 beat before the expected bar end
-     * (measured ~0.86-0.87 beats early at 120 BPM). Keep that as a wrap while
-     * still rejecting mid-bar landings and mid-bar departures (> 1 beat early). */
+     * back to a bar line (e.g. 0.0) well before the expected bar end (0.86 to
+     * 1.39+ beats early observed). Any backward jump (> 1 beat) that lands on
+     * a bar line while playing at the same tempo is treated as a loop wrap;
+     * forward jumps and mid-bar landings still abort with CAP_ERR_MOVE. */
     double tol = sample_ppq * (double)(c->last_frames > t->frames ? c->last_frames : t->frames) + jitter;
-    if (!on_bar_line(t->ppq, bar, tol)) return 0;
-    double rem = fmod(last_end, bar);
-    if (rem < 0) rem += bar;
-    double after_bar = rem;
-    double before_bar = bar - rem;
-    return after_bar <= tol || before_bar <= 1.0 + tol;
+    return on_bar_line(t->ppq, bar, tol);
 }
 
 static int begin_take(cap_t *c, const cap_time_t *t, int boundary) {
