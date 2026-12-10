@@ -11,7 +11,7 @@ Q-links come in fours. First page:
 1. **Bars** — 1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, or 128. It starts on 4.
 2. **Arm** — turn it on. The line says **Armed**. Nothing is written yet. When the MPC is playing, the take starts on the next bar.
 3. **Folder** — where the wav goes. The line under the status is the full path. It starts on **card**.
-4. **Sync** — latency offset in ms (0–300 ms, default 110 ms). Shifts the take window later so beat 1 from the external machine lands on frame 0 of the wav.
+4. **Sync** — latency offset in ms (0–300 ms, default 100 ms). Covers the fixed external MIDI + machine delay; Capture measures the USB ring buffer delay automatically and adds it on top.
 
 The take is whatever this copy of Tributary is already playing: the switches that are on, after the **Level** knob on the first page. There is no separate source knob.
 
@@ -59,7 +59,15 @@ If the tempo changes during the take, or you hit stop, or the playhead jumps int
 
 The longest take is 128 bars at 60 BPM (about 8.5 minutes). Arm allocates a fixed 2 MB streaming ring buffer, not the audio block, and the side thread streams 24-bit wav samples to disk while the take runs.
 
-Compile with `-DTRIB_CAPTURE_DEBUG` to record a transport ring buffer and write `capture-debug.txt` in the capture folder whenever `Error: transport moved` fires (off in release builds).
+## Latency path
+
+From the MPC bar line to frame 0 of the recorded wav, audio passes through:
+
+1. **MPC MIDI Out → Elektron machine → USB interrupt bundle (`ep 0x83`)**: fixed external latency (~100 ms on the MPC One + Digitone II, plus 28 frames ≈ 0.6 ms per 4-block Overbridge URB). Covered by the **Sync** knob.
+2. **USB audio ring (`g_ring`, 16,384 frames at 48 kHz)**: `hear_thread` writes incoming 48 kHz frames at `g_w`, and `render()` reads at `P->rpos`. Nominal spare is `HEAR_LAG` (512 frames ≈ 10.7 ms), but `render()` only stall-jumps past half the ring (8,192 frames ≈ 170 ms) and otherwise walks back at ~0.5 ms/s, so `usb_ring_fill = w - P->rpos` can sit at a different level from take to take while staying steady within a take. Capture smooths `usb_ring_fill` over a 16-block (~50 ms) window before each bar boundary and adds it automatically to **Sync**.
+3. **Resampler (`g_filt`) and capture streaming ring (`c->ring`)**: Capture copies raw 48 kHz frames directly from `g_ring` (bypassing the 32-tap resampler, 0 frames delay) into the FIFO `c->ring` (0 offset).
+
+Compile with `-DTRIB_CAPTURE_DEBUG` to record a transport ring buffer and append per-take diagnostics to `capture-debug.txt` in the capture folder (capped at ~200 KB; off in release builds).
 
 ## What the computer already checked
 

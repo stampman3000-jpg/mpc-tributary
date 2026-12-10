@@ -22,9 +22,12 @@
 /* Fixed 2 MB SPSC streaming ring buffer (524,288 stereo int16 frames = 10.9 s at 48 kHz). */
 #define CAP_RING_FRAMES (512u * 1024u)
 #define CAP_RING_MASK (CAP_RING_FRAMES - 1u)
+/* Sliding window (~50 ms at 128-frame host renders) to smooth USB ring fill. */
+#define CAP_FILL_WIN 16
 #ifdef TRIB_CAPTURE_DEBUG
 #define CAP_DBG_N 24
 #define CAP_DBG_TAIL 8
+#define CAP_DBG_MAX_BYTES (200u * 1024u)
 #endif
 
 enum { ST_IDLE = 0, ST_ARMED, ST_DELAY, ST_REC, ST_SAVING };
@@ -84,6 +87,9 @@ struct cap {
     uint32_t start_wait_frames;
     uint32_t first_audio_frames;
     uint32_t src_ring_behind;
+    uint32_t fill_hist[CAP_FILL_WIN];
+    int fill_pos;
+    int fill_count;
     uint64_t stream_sample_pos;
     double last_ppq;
     double last_bpm;
@@ -110,10 +116,16 @@ struct cap {
     uint64_t dbg_start_sample_pos;
     int dbg_start_boundary;
     uint32_t dbg_start_ring_behind;
+    uint32_t dbg_start_ring_instant;
+    uint32_t dbg_ring_min;
+    uint32_t dbg_ring_max;
     uint32_t dbg_first_audio_frames;
+    int dbg_measured_file_frames;
+    int dbg_measured_host_frames;
     int dbg_sync_ms;
     int dbg_sync_host_frames;
-    int dbg_sync_file_frames;
+    int dbg_total_host_frames;
+    int dbg_total_file_frames;
     uint32_t dbg_leading_zeros;
     uint32_t dbg_total_zeros;
     int dbg_saw_nonzero;
@@ -474,6 +486,39 @@ static const char *mode_name(int mode) {
     }
 }
 
+static void trim_debug_file(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0 || (size_t)st.st_size <= CAP_DBG_MAX_BYTES) return;
+    size_t keep = CAP_DBG_MAX_BYTES / 2u;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    if (fseek(f, (long)((size_t)st.st_size - keep), SEEK_SET) != 0) {
+        fclose(f);
+        return;
+    }
+    char *buf = malloc(keep + 1u);
+    if (!buf) {
+        fclose(f);
+        return;
+    }
+    size_t got = fread(buf, 1, keep, f);
+    fclose(f);
+    buf[got] = '\0';
+    const char *start = strstr(buf, "\n# Tributary capture-debug");
+    if (start) start++;
+    else {
+        const char *nl = strchr(buf, '\n');
+        start = nl ? nl + 1 : buf;
+    }
+    f = fopen(path, "wb");
+    if (f) {
+        size_t rem = got - (size_t)(start - buf);
+        if (rem > 0) fwrite(start, 1, rem, f);
+        fclose(f);
+    }
+    free(buf);
+}
+
 static void write_debug_dump(cap_t *c) {
     char dir[CAP_PATH];
     char path[CAP_PATH];
@@ -481,7 +526,8 @@ static void write_debug_dump(cap_t *c) {
     if (!dir[0]) return;
     if (mkdir(dir, 0755) != 0 && errno != EEXIST) return;
     join_path(path, sizeof path, dir, "capture-debug.txt");
-    FILE *f = fopen(path, "w");
+    trim_debug_file(path);
+    FILE *f = fopen(path, "a");
     if (!f) return;
     time_t now = time(NULL);
     struct tm tm;
@@ -511,27 +557,30 @@ static void write_take_debug(const cap_t *c, const char *dir, const char *wav_pa
     char path[CAP_PATH];
     if (!dir || !dir[0]) return;
     join_path(path, sizeof path, dir, "capture-debug.txt");
-    FILE *f = fopen(path, "w");
+    trim_debug_file(path);
+    FILE *f = fopen(path, "a");
     if (!f) return;
     time_t now = time(NULL);
     struct tm tm;
     char stamp[32];
     localtime_r(&now, &tm);
     strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &tm);
+    int rate = c->job_rate >= 8000 ? c->job_rate : CAP_SR;
+    double meas_ms = (double)c->dbg_measured_file_frames * 1000.0 / (double)rate;
     fprintf(f, "# Tributary capture-debug (TAKE_START) %s\n", stamp);
     fprintf(f, "file=%s\n", wav_path ? wav_path : "");
-    fprintf(f, "start_ppq=%.6f\n", c->dbg_start_ppq);
-    fprintf(f, "sample_pos=%llu\n", (unsigned long long)c->dbg_start_sample_pos);
-    fprintf(f, "boundary_sample=%d\n", c->dbg_start_boundary);
-    fprintf(f, "usb_ring_fill=%u\n", c->dbg_start_ring_behind);
+    fprintf(f, "start_ppq=%.6f boundary_sample=%d sample_pos=%llu\n",
+            c->dbg_start_ppq, c->dbg_start_boundary, (unsigned long long)c->dbg_start_sample_pos);
+    fprintf(f, "usb_ring_boundary=%u usb_ring_instant=%u usb_ring_min=%u usb_ring_max=%u\n",
+            c->dbg_start_ring_behind, c->dbg_start_ring_instant, c->dbg_ring_min, c->dbg_ring_max);
+    fprintf(f, "measured_delay_frames=%d (host=%d) measured_delay_ms=%.2f\n",
+            c->dbg_measured_file_frames, c->dbg_measured_host_frames, meas_ms);
+    fprintf(f, "sync_ms=%d total_offset_host_frames=%d total_offset_file_frames=%d\n",
+            c->dbg_sync_ms, c->dbg_total_host_frames, c->dbg_total_file_frames);
     fprintf(f, "midi_start_to_audio_frames=%u (%.1f ms at 44.1k)\n",
             c->dbg_first_audio_frames, (double)c->dbg_first_audio_frames * 1000.0 / (double)CAP_SR);
-    fprintf(f, "sync_ms=%d sync_host_frames=%d sync_file_frames=%d\n",
-            c->dbg_sync_ms, c->dbg_sync_host_frames, c->dbg_sync_file_frames);
-    fprintf(f, "first_onset_frame=%d\n", c->dbg_first_onset_frame);
-    fprintf(f, "leading_zero_frames=%u\n", c->dbg_leading_zeros);
-    fprintf(f, "total_zero_frames=%u\n", c->dbg_total_zeros);
-    fprintf(f, "written_frames=%u\n", frames);
+    fprintf(f, "first_onset_frame=%d leading_zero_frames=%u total_zero_frames=%u written_frames=%u\n",
+            c->dbg_first_onset_frame, c->dbg_leading_zeros, c->dbg_total_zeros, frames);
     fclose(f);
 }
 #endif
@@ -929,6 +978,13 @@ static int is_wrap(const cap_t *c, const cap_time_t *t, double hop) {
     return on_bar_line(t->ppq, bar, tol);
 }
 
+static uint32_t smooth_ring_fill(const cap_t *c) {
+    if (c->fill_count < 1) return c->src_ring_behind;
+    uint64_t sum = 0;
+    for (int i = 0; i < c->fill_count; i++) sum += c->fill_hist[i];
+    return (uint32_t)((sum + (uint64_t)(c->fill_count / 2)) / (uint64_t)c->fill_count);
+}
+
 static int begin_take(cap_t *c, const cap_time_t *t, int boundary) {
     int numer = t->numer >= 1 ? t->numer : 4;
     int denom = t->denom >= 1 ? t->denom : 4;
@@ -939,7 +995,12 @@ static int begin_take(cap_t *c, const cap_time_t *t, int boundary) {
         set_err(c, CAP_ERR_LONG);
         return 0;
     }
-    int latency = atomic_load_explicit(&c->latency, memory_order_relaxed);
+    int sync_host = atomic_load_explicit(&c->latency, memory_order_relaxed);
+    uint32_t ring_avg = smooth_ring_fill(c);
+    int buf_host = (int)llround((double)ring_avg * (double)CAP_SR / (double)rate);
+    if (buf_host < 0) buf_host = 0;
+    if (buf_host > CAP_SR) buf_host = CAP_SR;
+    int total_host = sync_host + buf_host;
     c->rec_bpm = t->bpm;
     c->lat_num = numer;
     c->lat_den = denom;
@@ -960,17 +1021,23 @@ static int begin_take(cap_t *c, const cap_time_t *t, int boundary) {
     c->dbg_start_ppq = t->ppq;
     c->dbg_start_sample_pos = c->stream_sample_pos;
     c->dbg_start_boundary = boundary;
-    c->dbg_start_ring_behind = c->src_ring_behind;
+    c->dbg_start_ring_behind = ring_avg;
+    c->dbg_start_ring_instant = c->src_ring_behind;
+    c->dbg_ring_min = c->src_ring_behind;
+    c->dbg_ring_max = c->src_ring_behind;
     c->dbg_first_audio_frames = c->first_audio_frames;
+    c->dbg_measured_file_frames = (int)ring_avg;
+    c->dbg_measured_host_frames = buf_host;
     c->dbg_sync_ms = atomic_load_explicit(&c->sync_ms, memory_order_relaxed);
-    c->dbg_sync_host_frames = latency;
-    c->dbg_sync_file_frames = (int)llround((double)latency * (double)rate / (double)CAP_SR);
+    c->dbg_sync_host_frames = sync_host;
+    c->dbg_total_host_frames = total_host;
+    c->dbg_total_file_frames = (int)llround((double)total_host * (double)rate / (double)CAP_SR);
     c->dbg_leading_zeros = 0;
     c->dbg_total_zeros = 0;
     c->dbg_saw_nonzero = 0;
     c->dbg_first_onset_frame = -1;
 #endif
-    int start = boundary + latency;
+    int start = boundary + total_host;
     if (start < t->frames) {
         c->skip = start;
         c->keep = t->frames - start;
@@ -1113,8 +1180,18 @@ void cap_transport(cap_t *c, const cap_time_t *t) {
 void cap_note_source(cap_t *c, const int16_t *lr, int frames, uint32_t ring_behind) {
     if (!c || frames < 1) return;
     c->src_ring_behind = ring_behind;
+    c->fill_hist[c->fill_pos] = ring_behind;
+    c->fill_pos = (c->fill_pos + 1) % CAP_FILL_WIN;
+    if (c->fill_count < CAP_FILL_WIN) c->fill_count++;
+    int mode = atomic_load_explicit(&c->mode, memory_order_acquire);
+#ifdef TRIB_CAPTURE_DEBUG
+    if (mode == ST_DELAY || mode == ST_REC) {
+        if (ring_behind < c->dbg_ring_min) c->dbg_ring_min = ring_behind;
+        if (ring_behind > c->dbg_ring_max) c->dbg_ring_max = ring_behind;
+    }
+#endif
     if (!lr) return;
-    if (atomic_load_explicit(&c->mode, memory_order_acquire) != ST_ARMED) return;
+    if (mode != ST_ARMED) return;
     if (!c->wait_audio || !c->play_active) return;
     for (int i = 0; i < frames; i++) {
         if (lr[i * 2] != 0 || lr[i * 2 + 1] != 0) {

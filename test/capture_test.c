@@ -538,16 +538,24 @@ int main(void) {
             char dbg_path[1024];
             snprintf(dbg_path, sizeof dbg_path, "%s/capture-debug.txt", dir);
 #ifdef TRIB_CAPTURE_DEBUG
-            char dbg_buf[4096];
+            char dbg_buf[16384];
             size_t got = 0;
             FILE *f = fopen(dbg_path, "rb");
             if (f) {
+                if (fseek(f, 0, SEEK_END) == 0) {
+                    long sz = ftell(f);
+                    if (sz > (long)(sizeof dbg_buf - 1))
+                        fseek(f, sz - (long)(sizeof dbg_buf - 1), SEEK_SET);
+                    else
+                        fseek(f, 0, SEEK_SET);
+                }
                 got = fread(dbg_buf, 1, sizeof dbg_buf - 1, f);
                 dbg_buf[got] = '\0';
                 fclose(f);
             }
-            check(f != NULL && strstr(dbg_buf, "CAP_ERR_MOVE") && strstr(dbg_buf, "6.200000"),
-                  "transport moved writes capture-debug.txt when TRIB_CAPTURE_DEBUG is enabled");
+            check(f != NULL && strstr(dbg_buf, "CAP_ERR_MOVE") && strstr(dbg_buf, "6.200000")
+                  && strstr(dbg_buf, "TAKE_START") && strstr(dbg_buf, "measured_delay_frames="),
+                  "transport moved and takes append to capture-debug.txt when TRIB_CAPTURE_DEBUG is enabled");
 #else
             check(access(dbg_path, F_OK) != 0,
                   "release build does not write capture-debug.txt");
@@ -837,6 +845,81 @@ int main(void) {
             check(st == CAP_SAVED && read_wav(cap_last_file(c), &lr, &n) == 0 && n == want
                   && lr[0] == tone(delay) && lr[(n - 1) * 2] == tone(delay + want - 1),
                   "early MPC wrap trace saves with exact 110 ms Sync offset");
+            free(lr);
+            cap_destroy(c);
+        }
+
+        /* Auto buffer-delay compensation: fixed Sync = 40 ms, variable USB ring
+         * buffer delay per take (5 ms, 35 ms, 65 ms) with realistic +-28 frame
+         * bundle jitter. Click 0 must land within 1 ms (<= 44 frames at 44.1k)
+         * of frame 0 in every take. */
+        int buf_ms_vals[3] = { 5, 35, 65 };
+        for (int bi = 0; bi < 3; bi++) {
+            int buf_ms = buf_ms_vals[bi];
+            cap_t *c = fresh(dir, 0, 0); /* 1 bar */
+            int16_t *lr = NULL;
+            int n = 0;
+            char what[128];
+            cap_set_sync_ms(c, 40);
+            /* Source clicks delayed by (buf_ms + 40 ms) relative to beat 4.0 bar start. */
+            int warmup_blocks = 24;
+            double ppq = 3.0;
+            int k = 0;
+            uint32_t base_ring = (uint32_t)cap_sync_frames(buf_ms, CAP_SR);
+            /* Warm up the 16-block fill smoother with +-28 frame sawtooth jitter. */
+            for (int w = 0; w < warmup_blocks; w++) {
+                int16_t zbuf[512];
+                memset(zbuf, 0, sizeof zbuf);
+                cap_time_t t;
+                memset(&t, 0, sizeof t);
+                t.ppq = ppq; t.bpm = 120.0; t.numer = 4; t.denom = 4;
+                t.bar_start = -1.0; t.playing = 1; t.frames = 256;
+                cap_transport(c, &t);
+                uint32_t jit = base_ring + (uint32_t)((w & 1) ? 20 : -20);
+                cap_note_source(c, zbuf, 256, jit);
+                k += 256;
+                ppq = step_ppq(ppq, 120.0, 256);
+            }
+            int bar_sample = k + sample_of(ppq, 4.0, 120.0);
+            g_click_delay = bar_sample + cap_sync_frames(buf_ms + 40, CAP_SR);
+            cap_arm(c);
+            int st = CAP_IDLE;
+            for (int b = 0; b < 4000; b++) {
+                st = cap_code(c);
+                if (st == CAP_SAVED || st == CAP_ERROR || st == CAP_CANCELLED) break;
+                if (st == CAP_RECORDING && !cap_arm_on(c)) break;
+                int16_t buf[512];
+                for (int i = 0; i < 256; i++) {
+                    int16_t s = click16_at(k + i);
+                    buf[i * 2] = s;
+                    buf[i * 2 + 1] = (int16_t)(-s / 2);
+                }
+                cap_time_t t;
+                memset(&t, 0, sizeof t);
+                t.ppq = ppq; t.bpm = 120.0; t.numer = 4; t.denom = 4;
+                t.bar_start = -1.0; t.playing = 1; t.frames = 256;
+                cap_transport(c, &t);
+                uint32_t jit = base_ring + (uint32_t)((b & 1) ? 20 : -20);
+                cap_note_source(c, buf, 256, jit);
+                /* Write directly without resetting fill_hist to 0 (unlike cap_audio). */
+                int skip = 0, keep = 0;
+                cap_take_span(c, 256, &skip, &keep);
+                if (keep > 0) cap_write(c, buf + (size_t)skip * 2, keep);
+                k += 256;
+                ppq = step_ppq(ppq, 120.0, 256);
+            }
+            st = cap_wait(c, 4000);
+            int want = (int)cap_length_frames(1, 4, 4, 120.0);
+            int first_click = -1;
+            if (st == CAP_SAVED && read_wav(cap_last_file(c), &lr, &n) == 0 && n == want) {
+                for (int i = 0; i < n && i < 400; i++) {
+                    if (lr[i * 2] >= 10000) { first_click = i; break; }
+                }
+            }
+            snprintf(what, sizeof what,
+                     "auto buffer-delay (%d ms ring + 40 ms Sync) lands click 0 within 1 ms (got frame %d)",
+                     buf_ms, first_click);
+            check(st == CAP_SAVED && n == want && first_click >= 0 && first_click <= 44, what);
             free(lr);
             cap_destroy(c);
         }

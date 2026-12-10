@@ -18,7 +18,7 @@
  * CAP_LATENCY_SAMPLES of the file, about 11 ms, enough for a 256-sample block. */
 #define CAP_HEAR_LAG 512
 #define CAP_LATENCY_SAMPLES ((CAP_HEAR_LAG * CAP_SR + 24000) / 48000)
-#define CAP_DEFAULT_SYNC_MS 110
+#define CAP_DEFAULT_SYNC_MS 100
 #define CAP_MAX_SYNC_MS 300
 
 enum {
