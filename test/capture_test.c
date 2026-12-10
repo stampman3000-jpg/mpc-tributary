@@ -69,6 +69,7 @@ static int run(cap_t *c, double ppq, double bpm, int numer, int denom, double ba
     for (int n = 0; n < guard; n++) {
         int st = cap_code(c);
         if (st == CAP_SAVED || st == CAP_ERROR || st == CAP_CANCELLED) break;
+        if (st == CAP_RECORDING && !cap_arm_on(c)) break;
         feed(c, ppq, bpm, numer, denom, bar_start, 1, cycle, c0, c1, frames, k, sig);
         k += frames;
         double next = step_ppq(ppq, bpm, frames);
@@ -544,6 +545,48 @@ int main(void) {
 #endif
         }
         cap_destroy(c);
+    }
+
+    {
+        /* Plain 4-bar (16-beat) looping sequence at 120 BPM, 256-frame blocks,
+         * with realistic MPC One 960-PPQN tick quantization jitter, recorded at
+         * 1, 4, and 8 bars. */
+        int bar_indices[3] = { 0, 3, 7 }; /* 1, 4, 8 bars */
+        int bar_counts[3]  = { 1, 4, 8 };
+        for (int bi = 0; bi < 3; bi++) {
+            cap_t *c = fresh(dir, bar_indices[bi], 0);
+            double ppq = 0.0;
+            int k = 0;
+            int st = CAP_IDLE;
+            char what[96];
+            cap_arm(c);
+            for (int n = 0; n < 20000; n++) {
+                st = cap_code(c);
+                if (st == CAP_SAVED || st == CAP_ERROR || st == CAP_CANCELLED) break;
+                double shown = floor(ppq * 960.0 + 0.5) / 960.0;
+                if (shown >= 16.0) shown -= 16.0;
+                feed(c, shown, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, k, tone);
+                k += 256;
+                ppq = step_ppq(ppq, 120.0, 256);
+                if (ppq >= 16.0) ppq -= 16.0;
+                /* Yield briefly on 8-bar takes so the streaming writer drains the ring. */
+                if ((n & 127) == 127) usleep(2000);
+            }
+            st = cap_wait(c, 4000);
+            snprintf(what, sizeof what, "4-bar loop with MPC One jitter saves at %d bar%s",
+                     bar_counts[bi], bar_counts[bi] == 1 ? "" : "s");
+            check(st == CAP_SAVED, what);
+            if (st == CAP_SAVED) {
+                int16_t *lr = NULL;
+                int n = 0;
+                int want = (int)cap_length_frames(bar_counts[bi], 4, 4, 120.0);
+                snprintf(what, sizeof what, "4-bar loop at %d bar%s has exact length %d",
+                         bar_counts[bi], bar_counts[bi] == 1 ? "" : "s", want);
+                check(read_wav(cap_last_file(c), &lr, &n) == 0 && n == want, what);
+                free(lr);
+            }
+            cap_destroy(c);
+        }
     }
 
     {
