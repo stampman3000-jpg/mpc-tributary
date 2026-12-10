@@ -8,17 +8,23 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <stdatomic.h>
 
 #define CAP_PATH 1024
+#define CAP_CB_DEFAULT_SOCK "/run/mpc-ext.sock"
+#define CAP_CB_POS_HIST 8
 /* Fixed 2 MB SPSC streaming ring buffer (524,288 stereo int16 frames = 10.9 s at 48 kHz). */
 #define CAP_RING_FRAMES (512u * 1024u)
 #define CAP_RING_MASK (CAP_RING_FRAMES - 1u)
@@ -30,6 +36,11 @@
 #define CAP_DBG_MAX_BYTES (200u * 1024u)
 #define CAP_DBG_WRAP_N 8
 #endif
+
+typedef struct {
+    atomic_uint seq; /* even = stable, odd = writer updating */
+    cap_pos_t pos;
+} cap_cb_slot_t;
 
 enum { ST_IDLE = 0, ST_ARMED, ST_DELAY, ST_REC, ST_SAVING };
 
@@ -104,7 +115,43 @@ struct cap {
     int job_bars;
     int rate;
     int job_rate;
+    /* Clip Bridge clock client (background thread + lock-free seqlock). */
+    pthread_t cb_thread;
+    int cb_thread_on;
+    atomic_int cb_quit;
+    atomic_int cb_required;
+    atomic_int cb_connected;
+    atomic_int cb_sock_gen;
+    char cb_sock_path[256];
+    cap_cb_slot_t cb_slot;
+    uint64_t cb_last_ts_us;
+    int cb_prev_playing;
+    int64_t cb_prev_tick;
+    double cb_prev_bpm;
+    uint32_t cb_prev_epoch;
+    double cb_step1_base_us;
+    double cb_step1_off_sum;
+    double cb_step1_off_sq;
+    double cb_step1_off_min;
+    double cb_step1_off_max;
+    int cb_step1_n;
+    int cb_have_target;
+    double cb_target_step1_us;
+    double cb_target_reason_wrap;
 #ifdef TRIB_CAPTURE_DEBUG
+    cap_pos_t dbg_pos_hist[CAP_CB_POS_HIST];
+    int dbg_pos_hist_pos;
+    int dbg_pos_hist_n;
+    cap_pos_t dbg_pos_snap[CAP_CB_POS_HIST];
+    int dbg_pos_snap_n;
+    int dbg_use_cb;
+    double dbg_step1_us;
+    uint64_t dbg_block_ts_us;
+    int dbg_chosen_start_sample;
+    double dbg_jitter_min_us;
+    double dbg_jitter_max_us;
+    double dbg_jitter_rms_us;
+    int dbg_jitter_n;
     cap_dbg_t dbg_ring[CAP_DBG_N];
     int dbg_pos;
     int dbg_count;
@@ -224,6 +271,7 @@ static void set_err(cap_t *c, int err) {
     if (c->saw_stopped) c->last_valid = 0;
     c->start_wait_frames = 0;
     c->first_audio_frames = 0;
+    c->cb_have_target = 0;
 #ifdef TRIB_CAPTURE_DEBUG
     if (err != CAP_ERR_MOVE) {
         c->dbg_pos = 0;
@@ -395,6 +443,220 @@ void cap_set_rate(cap_t *c, int rate) {
 void cap_set_tag(cap_t *c, const char *device_name) {
     if (!c || recording(c)) return;
     apply_tag(c, device_name);
+}
+
+static uint64_t cap_monotonic_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000) + (uint64_t)(ts.tv_nsec / 1000L);
+}
+
+static void cb_publish_pos(cap_t *c, const cap_pos_t *p) {
+    uint32_t s = atomic_load_explicit(&c->cb_slot.seq, memory_order_relaxed);
+    atomic_store_explicit(&c->cb_slot.seq, s + 1u, memory_order_release);
+    c->cb_slot.pos = *p;
+    atomic_store_explicit(&c->cb_slot.seq, s + 2u, memory_order_release);
+}
+
+static int cb_read_pos(const cap_t *c, cap_pos_t *out) {
+    for (int tries = 0; tries < 4; tries++) {
+        uint32_t s1 = atomic_load_explicit(&c->cb_slot.seq, memory_order_acquire);
+        if (s1 & 1u) continue;
+        if (s1 == 0) return 0;
+        cap_pos_t tmp = c->cb_slot.pos;
+        atomic_thread_fence(memory_order_acquire);
+        uint32_t s2 = atomic_load_explicit(&c->cb_slot.seq, memory_order_acquire);
+        if (s1 == s2) { *out = tmp; return 1; }
+    }
+    return 0;
+}
+
+static int cb_parse_transport_line(const char *line, cap_pos_t *out) {
+    if (!line || strncmp(line, "TRANSPORT ", 10) != 0) return 0;
+    cap_pos_t p;
+    memset(&p, 0, sizeof p);
+    p.numer = 4;
+    p.denom = 4;
+    int got_tick = 0, got_ts = 0;
+    const char *s = line + 10;
+    while (*s) {
+        while (*s == ' ') s++;
+        if (!*s || *s == '\n' || *s == '\r') break;
+        const char *tok = s;
+        while (*s && *s != ' ' && *s != '\n' && *s != '\r') s++;
+        const char *eq = memchr(tok, '=', (size_t)(s - tok));
+        if (!eq) continue;
+        size_t klen = (size_t)(eq - tok);
+        const char *val = eq + 1;
+        if (klen == 7 && !memcmp(tok, "playing", 7)) p.playing = atoi(val) != 0;
+        else if (klen == 3 && !memcmp(tok, "bpm", 3)) p.bpm = strtod(val, NULL);
+        else if (klen == 6 && !memcmp(tok, "ts_num", 6)) { int v = atoi(val); if (v >= 1) p.numer = v; }
+        else if (klen == 6 && !memcmp(tok, "ts_den", 6)) { int v = atoi(val); if (v >= 1) p.denom = v; }
+        else if (klen == 8 && !memcmp(tok, "seq_tick", 8)) { p.seq_tick = strtoll(val, NULL, 10); got_tick = 1; }
+        else if (klen == 7 && !memcmp(tok, "seq_len", 7)) p.seq_len = strtoll(val, NULL, 10);
+        else if (klen == 5 && !memcmp(tok, "ts_us", 5)) { p.ts_us = strtoull(val, NULL, 10); got_ts = 1; }
+        else if (klen == 5 && !memcmp(tok, "epoch", 5)) p.epoch = (uint32_t)strtoul(val, NULL, 10);
+    }
+    if (!got_tick || !got_ts) return 0;
+    *out = p;
+    return 1;
+}
+
+static int cb_connect_nonblock(const char *path) {
+    if (!path || !path[0]) return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+#ifdef SO_NOSIGPIPE
+    {
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    }
+#endif
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    size_t plen = strlen(path);
+    if (plen >= sizeof sa.sun_path) { close(fd); return -1; }
+    memcpy(sa.sun_path, path, plen + 1u);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) < 0) {
+        if (errno != EINPROGRESS) { close(fd); return -1; }
+        struct pollfd pfd = { fd, POLLOUT, 0 };
+        if (poll(&pfd, 1, 200) <= 0) { close(fd); return -1; }
+        int err = 0;
+        socklen_t elen = sizeof err;
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
+static int cb_poll_pos_once(int fd, cap_pos_t *out) {
+    const char *req = "POS\n";
+    size_t sent = 0;
+    while (sent < 4) {
+        struct pollfd pfd = { fd, POLLOUT, 0 };
+        if (poll(&pfd, 1, 150) <= 0) return -1;
+#ifdef MSG_NOSIGNAL
+        ssize_t n = send(fd, req + sent, 4 - sent, MSG_NOSIGNAL);
+#else
+        ssize_t n = send(fd, req + sent, 4 - sent, 0);
+#endif
+        if (n <= 0) {
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+    char rbuf[4096];
+    size_t used = 0;
+    int got_transport = 0;
+    for (;;) {
+        char *nl;
+        while ((nl = memchr(rbuf, '\n', used)) != NULL) {
+            *nl = '\0';
+            if (strncmp(rbuf, "TRANSPORT ", 10) == 0) {
+                if (cb_parse_transport_line(rbuf, out)) got_transport = 1;
+            } else if (strncmp(rbuf, "END", 3) == 0) {
+                return got_transport ? 0 : -1;
+            } else if (strncmp(rbuf, "ERR", 3) == 0) {
+                return -1;
+            }
+            size_t adv = (size_t)(nl - rbuf) + 1u;
+            used -= adv;
+            if (used > 0) memmove(rbuf, nl + 1, used);
+        }
+        if (used >= sizeof rbuf - 1u) return -1;
+        struct pollfd pfd = { fd, POLLIN, 0 };
+        if (poll(&pfd, 1, 200) <= 0) return -1;
+        ssize_t n = recv(fd, rbuf + used, sizeof rbuf - 1u - used, 0);
+        if (n <= 0) {
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            return -1;
+        }
+        used += (size_t)n;
+    }
+}
+
+static void cb_sleep_ms(cap_t *c, int ms, int gen) {
+    for (int waited = 0; waited < ms; waited += 25) {
+        if (atomic_load_explicit(&c->cb_quit, memory_order_acquire)) return;
+        if (atomic_load_explicit(&c->cb_sock_gen, memory_order_acquire) != gen) return;
+        int m = atomic_load_explicit(&c->mode, memory_order_acquire);
+        if (ms > 25 && (m == ST_ARMED || m == ST_DELAY || m == ST_REC)) return;
+        int step = (ms - waited) < 25 ? (ms - waited) : 25;
+        struct timespec ts = { 0, (long)step * 1000000L };
+        nanosleep(&ts, NULL);
+    }
+}
+
+static void *cb_thread_main(void *arg) {
+    cap_t *c = arg;
+    int fd = -1;
+    int seen_gen = -1;
+    while (!atomic_load_explicit(&c->cb_quit, memory_order_acquire)) {
+        int gen = atomic_load_explicit(&c->cb_sock_gen, memory_order_acquire);
+        if (gen != seen_gen) {
+            if (fd >= 0) { close(fd); fd = -1; }
+            seen_gen = gen;
+        }
+        char path[256];
+        snprintf(path, sizeof path, "%s", c->cb_sock_path);
+        if (!path[0]) {
+            cb_sleep_ms(c, 100, gen);
+            continue;
+        }
+        if (fd < 0) {
+            fd = cb_connect_nonblock(path);
+            if (fd < 0) {
+                atomic_store_explicit(&c->cb_connected, 0, memory_order_release);
+                cb_sleep_ms(c, 2000, gen);
+                continue;
+            }
+        }
+        cap_pos_t pos;
+    memset(&pos, 0, sizeof pos);
+        if (cb_poll_pos_once(fd, &pos) == 0) {
+            cb_publish_pos(c, &pos);
+            atomic_store_explicit(&c->cb_connected, 1, memory_order_release);
+            int m = atomic_load_explicit(&c->mode, memory_order_acquire);
+            int wait_ms = (m == ST_ARMED || m == ST_DELAY || m == ST_REC) ? 6 : 200;
+            cb_sleep_ms(c, wait_ms, gen);
+        } else {
+            close(fd);
+            fd = -1;
+            atomic_store_explicit(&c->cb_connected, 0, memory_order_release);
+            cb_sleep_ms(c, 2000, gen);
+        }
+    }
+    if (fd >= 0) close(fd);
+    return NULL;
+}
+
+void cap_set_cb_socket(cap_t *c, const char *path) {
+    if (!c) return;
+    c->cb_sock_path[0] = '\0';
+    if (path && path[0]) snprintf(c->cb_sock_path, sizeof c->cb_sock_path, "%s", path);
+    atomic_store_explicit(&c->cb_connected, 0, memory_order_release);
+    atomic_fetch_add_explicit(&c->cb_sock_gen, 1, memory_order_release);
+}
+
+void cap_set_require_cb(cap_t *c, int required) {
+    if (!c) return;
+    atomic_store_explicit(&c->cb_required, required ? 1 : 0, memory_order_release);
+}
+
+void cap_push_pos(cap_t *c, const cap_pos_t *pos) {
+    if (!c || !pos) return;
+    cb_publish_pos(c, pos);
+    atomic_store_explicit(&c->cb_connected, 1, memory_order_release);
+}
+
+int cap_cb_connected(const cap_t *c) {
+    return c ? atomic_load_explicit(&c->cb_connected, memory_order_acquire) : 0;
 }
 
 void cap_set_override(cap_t *c, const char *folder) {
@@ -577,9 +839,26 @@ static void write_take_debug(const cap_t *c, const char *dir, const char *wav_pa
     double meas_ms = (double)c->dbg_measured_file_frames * 1000.0 / (double)rate;
     fprintf(f, "# Tributary capture-debug (TAKE_START) %s\n", stamp);
     fprintf(f, "file=%s\n", wav_path ? wav_path : "");
-    fprintf(f, "start_reason=%s ppq_before=%.6f ppq_after=%.6f wrap_sample=%d\n",
+    fprintf(f, "source=%s start_reason=%s ppq_before=%.6f ppq_after=%.6f wrap_sample=%d\n",
+            c->dbg_use_cb ? "clipbridge" : "host",
             c->dbg_start_reason[0] ? c->dbg_start_reason : "?",
             c->dbg_ppq_before, c->dbg_ppq_after, c->dbg_wrap_sample);
+    if (c->dbg_use_cb) {
+        fprintf(f, "step1_us=%.1f block_ts_us=%llu chosen_start_sample=%d\n",
+                c->dbg_step1_us, (unsigned long long)c->dbg_block_ts_us, c->dbg_chosen_start_sample);
+        fprintf(f, "poll_jitter_us n=%d min=%.1f max=%.1f rms=%.1f\n",
+                c->dbg_jitter_n, c->dbg_jitter_min_us, c->dbg_jitter_max_us, c->dbg_jitter_rms_us);
+        if (c->dbg_pos_snap_n > 0) {
+            fprintf(f, "pos_samples=%d:", c->dbg_pos_snap_n);
+            for (int i = 0; i < c->dbg_pos_snap_n; i++) {
+                fprintf(f, " [tick=%lld/%lld ts=%llu]",
+                        (long long)c->dbg_pos_snap[i].seq_tick,
+                        (long long)c->dbg_pos_snap[i].seq_len,
+                        (unsigned long long)c->dbg_pos_snap[i].ts_us);
+            }
+            fprintf(f, "\n");
+        }
+    }
     fprintf(f, "start_ppq=%.6f boundary_sample=%d sample_pos=%llu\n",
             c->dbg_start_ppq, c->dbg_start_boundary, (unsigned long long)c->dbg_start_sample_pos);
     if (c->dbg_armed_wraps > 0) {
@@ -800,6 +1079,10 @@ static int ensure_thread(cap_t *c) {
 
 int cap_arm(cap_t *c) {
     if (!c) return -1;
+    if (atomic_load_explicit(&c->cb_required, memory_order_acquire)
+        && !atomic_load_explicit(&c->cb_connected, memory_order_acquire)) {
+        return -1;
+    }
     int mode = atomic_load_explicit(&c->mode, memory_order_acquire);
     if (mode == ST_ARMED || mode == ST_DELAY || mode == ST_REC || mode == ST_SAVING) return 0;
     char dir[CAP_PATH];
@@ -835,6 +1118,7 @@ int cap_arm(cap_t *c) {
     if (c->saw_stopped) c->last_valid = 0;
     c->start_wait_frames = 0;
     c->first_audio_frames = 0;
+    c->cb_have_target = 0;
 #ifdef TRIB_CAPTURE_DEBUG
     c->dbg_pos = 0;
     c->dbg_count = 0;
@@ -863,6 +1147,7 @@ void cap_cancel(cap_t *c) {
     if (c->saw_stopped) c->last_valid = 0;
     c->start_wait_frames = 0;
     c->first_audio_frames = 0;
+    c->cb_have_target = 0;
 #ifdef TRIB_CAPTURE_DEBUG
     c->dbg_pos = 0;
     c->dbg_count = 0;
@@ -885,6 +1170,11 @@ cap_t *cap_create(const char *data_dir) {
     apply_tag(c, "EL");
     c->rate = CAP_SR;
     c->job_rate = CAP_SR;
+    atomic_store_explicit(&c->cb_required, 1, memory_order_relaxed);
+    atomic_store_explicit(&c->cb_connected, 0, memory_order_relaxed);
+    snprintf(c->cb_sock_path, sizeof c->cb_sock_path, "%s", CAP_CB_DEFAULT_SOCK);
+    if (pthread_create(&c->cb_thread, NULL, cb_thread_main, c) == 0)
+        c->cb_thread_on = 1;
     cap_set_drive(c, data_dir);
     ensure_folder(c);
     return c;
@@ -894,6 +1184,11 @@ void cap_destroy(cap_t *c) {
     if (!c) return;
     atomic_store_explicit(&c->take_abort, 1, memory_order_release);
     atomic_store_explicit(&c->mode, ST_IDLE, memory_order_release);
+    if (c->cb_thread_on) {
+        atomic_store_explicit(&c->cb_quit, 1, memory_order_release);
+        pthread_join(c->cb_thread, NULL);
+        c->cb_thread_on = 0;
+    }
     if (c->thread_on) {
         atomic_store_explicit(&c->quit, 1, memory_order_release);
         pthread_join(c->thread, NULL);
@@ -1048,6 +1343,10 @@ static int begin_take(cap_t *c, const cap_time_t *t, int wrap_sample, int past_s
     (void)ppq_before;
 #endif
     int start = wrap_sample + total_host;
+    if (start < 0) start = 0;
+#ifdef TRIB_CAPTURE_DEBUG
+    c->dbg_chosen_start_sample = start;
+#endif
     if (start < t->frames) {
         c->skip = start;
         c->keep = t->frames - start;
@@ -1065,8 +1364,222 @@ static int begin_take(cap_t *c, const cap_time_t *t, int wrap_sample, int past_s
     return 1;
 }
 
+static void cb_reset_avg(cap_t *c, double step1_us) {
+    c->cb_step1_base_us = step1_us;
+    c->cb_step1_off_sum = 0.0;
+    c->cb_step1_off_sq = 0.0;
+    c->cb_step1_off_min = 0.0;
+    c->cb_step1_off_max = 0.0;
+    c->cb_step1_n = 1;
+}
+
+static void cb_accum_avg(cap_t *c, double step1_us) {
+    if (c->cb_step1_n < 1) {
+        cb_reset_avg(c, step1_us);
+        return;
+    }
+    double d = step1_us - c->cb_step1_base_us;
+    c->cb_step1_off_sum += d;
+    c->cb_step1_off_sq += d * d;
+    if (d < c->cb_step1_off_min) c->cb_step1_off_min = d;
+    if (d > c->cb_step1_off_max) c->cb_step1_off_max = d;
+    c->cb_step1_n++;
+}
+
+static double cb_mean_step1_us(const cap_t *c) {
+    if (c->cb_step1_n < 1) return 0.0;
+    return c->cb_step1_base_us + c->cb_step1_off_sum / (double)c->cb_step1_n;
+}
+
+static void cap_transport_cb(cap_t *c, const cap_time_t *t, const cap_pos_t *pos) {
+    uint64_t block_ts = t->block_ts_us ? t->block_ts_us : cap_monotonic_us();
+    int playing = pos->playing && pos->bpm > 0.0 && t->frames > 0;
+    int prev_playing = c->play_active;
+    int play_started = playing && !prev_playing;
+
+    if (t->frames > 0) c->stream_sample_pos += (uint64_t)t->frames;
+    if (!playing) {
+        c->saw_stopped = 1;
+        c->play_active = 0;
+        c->cb_step1_n = 0;
+        c->cb_have_target = 0;
+    } else {
+        c->saw_stopped = 0;
+        if (!c->play_active) {
+            c->play_active = 1;
+            c->start_wait_frames = 0;
+        }
+    }
+
+    int is_new_pos = (pos->ts_us != 0 && pos->ts_us != c->cb_last_ts_us);
+    int wrapped = 0;
+    if (is_new_pos) {
+        c->cb_last_ts_us = pos->ts_us;
+#ifdef TRIB_CAPTURE_DEBUG
+        c->dbg_pos_hist[c->dbg_pos_hist_pos] = *pos;
+        c->dbg_pos_hist_pos = (c->dbg_pos_hist_pos + 1) % CAP_CB_POS_HIST;
+        if (c->dbg_pos_hist_n < CAP_CB_POS_HIST) c->dbg_pos_hist_n++;
+#endif
+        if (playing && pos->bpm > 0.0) {
+            double us_per_tick = 60000000.0 / (pos->bpm * 960.0);
+            double cur_step1 = (double)pos->ts_us - (double)pos->seq_tick * us_per_tick;
+            int tempo_changed = c->cb_prev_bpm > 0.0 && fabs(pos->bpm - c->cb_prev_bpm) > 0.05;
+            int epoch_changed = c->cb_prev_epoch != 0 && pos->epoch != c->cb_prev_epoch;
+            if (!c->cb_prev_playing || tempo_changed || epoch_changed) {
+                cb_reset_avg(c, cur_step1);
+            } else if (pos->seq_tick < c->cb_prev_tick) {
+                wrapped = 1;
+                cb_reset_avg(c, cur_step1);
+            } else {
+                cb_accum_avg(c, cur_step1);
+            }
+            c->cb_prev_tick = pos->seq_tick;
+            c->cb_prev_bpm = pos->bpm;
+            c->cb_prev_epoch = pos->epoch;
+        }
+        c->cb_prev_playing = playing;
+    }
+
+    int mode = atomic_load_explicit(&c->mode, memory_order_acquire);
+    c->skip = 0;
+    c->keep = 0;
+    if (mode == ST_SAVING) return;
+    if (mode == ST_IDLE) {
+        if (atomic_exchange_explicit(&c->rearm, 0, memory_order_acq_rel)) {
+            c->wait_audio = !playing ? 1 : 0;
+            c->cb_have_target = 0;
+            atomic_store_explicit(&c->mode, ST_ARMED, memory_order_release);
+            atomic_store_explicit(&c->status, CAP_ARMED, memory_order_release);
+            mode = ST_ARMED;
+        } else {
+            return;
+        }
+    }
+    if (mode != ST_ARMED && mode != ST_DELAY && mode != ST_REC) return;
+
+    if (!playing) {
+        if (mode == ST_DELAY || mode == ST_REC) set_err(c, CAP_ERR_STOP);
+        else {
+            c->wait_audio = 1;
+            c->cb_have_target = 0;
+            c->start_wait_frames = 0;
+            c->first_audio_frames = 0;
+        }
+        return;
+    }
+
+    int numer = pos->numer >= 1 ? pos->numer : 4;
+    int denom = pos->denom >= 1 ? pos->denom : 4;
+    if (mode == ST_DELAY || mode == ST_REC) {
+        if (fabs(pos->bpm - c->rec_bpm) > 0.05) {
+            set_err(c, CAP_ERR_TEMPO);
+            return;
+        }
+        if (numer != c->lat_num || denom != c->lat_den) {
+            set_err(c, CAP_ERR_METER);
+            return;
+        }
+    }
+
+    if (mode == ST_ARMED) {
+        if (c->cb_step1_n >= 1 && pos->bpm > 0.0) {
+            double us_per_tick = 60000000.0 / (pos->bpm * 960.0);
+            double mean_step1 = cb_mean_step1_us(c);
+            double loop_us = pos->seq_len > 0 ? (double)pos->seq_len * us_per_tick : 0.0;
+            if (play_started && !c->wait_audio) {
+                c->cb_target_step1_us = mean_step1;
+                c->cb_target_reason_wrap = 0;
+                c->cb_have_target = 1;
+            } else if (wrapped && c->cb_have_target) {
+                /* Keep our pre-wrap averaged target if it's within 20 ms of the
+                 * newly observed wrap; otherwise snap to the new step 1. */
+                if (fabs(c->cb_target_step1_us - mean_step1) > 20000.0)
+                    c->cb_target_step1_us = mean_step1;
+                c->cb_target_reason_wrap = 1;
+            } else if (!c->cb_have_target && loop_us > 0.0) {
+                c->cb_target_step1_us = mean_step1 + loop_us;
+                c->cb_target_reason_wrap = 1;
+                c->cb_have_target = 1;
+            } else if (c->cb_have_target && c->cb_target_reason_wrap && loop_us > 0.0 && !wrapped) {
+                /* Refine target with each new POS sample before the wrap. */
+                double refined = mean_step1 + loop_us;
+                if (fabs(refined - c->cb_target_step1_us) < 20000.0)
+                    c->cb_target_step1_us = refined;
+            }
+        }
+        if (!c->wait_audio && c->cb_have_target) {
+            double block_dur_us = (double)t->frames * 1000000.0 / (double)CAP_SR;
+            double delta_us = c->cb_target_step1_us - (double)block_ts;
+            if (delta_us <= block_dur_us) {
+                int boundary_offset = (int)llround(delta_us * (double)CAP_SR / 1000000.0);
+                cap_time_t ct = *t;
+                ct.bpm = pos->bpm;
+                ct.numer = numer;
+                ct.denom = denom;
+                ct.ppq = (double)pos->seq_tick / 960.0;
+#ifdef TRIB_CAPTURE_DEBUG
+                c->dbg_use_cb = 1;
+                c->dbg_step1_us = c->cb_target_step1_us;
+                c->dbg_block_ts_us = block_ts;
+                c->dbg_jitter_n = c->cb_step1_n;
+                if (c->cb_step1_n > 0) {
+                    double mean_off = c->cb_step1_off_sum / (double)c->cb_step1_n;
+                    double var = c->cb_step1_off_sq / (double)c->cb_step1_n - mean_off * mean_off;
+                    c->dbg_jitter_min_us = c->cb_step1_off_min - mean_off;
+                    c->dbg_jitter_max_us = c->cb_step1_off_max - mean_off;
+                    c->dbg_jitter_rms_us = var > 0.0 ? sqrt(var) : 0.0;
+                } else {
+                    c->dbg_jitter_min_us = 0.0;
+                    c->dbg_jitter_max_us = 0.0;
+                    c->dbg_jitter_rms_us = 0.0;
+                }
+                int np = c->dbg_pos_hist_n;
+                if (np > CAP_CB_POS_HIST) np = CAP_CB_POS_HIST;
+                int pstart = (c->dbg_pos_hist_pos - np + CAP_CB_POS_HIST) % CAP_CB_POS_HIST;
+                for (int i = 0; i < np; i++)
+                    c->dbg_pos_snap[i] = c->dbg_pos_hist[(pstart + i) % CAP_CB_POS_HIST];
+                c->dbg_pos_snap_n = np;
+#endif
+                c->cb_have_target = 0;
+                if (!begin_take(c, &ct, boundary_offset, 0,
+                                c->cb_target_reason_wrap ? "wrap" : "start",
+                                (double)c->cb_prev_tick / 960.0))
+                    return;
+            }
+        }
+    } else if (mode == ST_DELAY) {
+        if (c->delay_left >= t->frames) {
+            c->delay_left -= t->frames;
+        } else {
+            c->skip = c->delay_left;
+            c->keep = t->frames - c->delay_left;
+            if (c->keep > c->rec_left) c->keep = c->rec_left;
+            c->delay_left = 0;
+            atomic_store_explicit(&c->mode, ST_REC, memory_order_release);
+        }
+    } else if (mode == ST_REC) {
+        c->skip = 0;
+        c->keep = t->frames;
+        if (c->keep > c->rec_left) c->keep = c->rec_left;
+    }
+}
+
 void cap_transport(cap_t *c, const cap_time_t *t) {
     if (!c || !t) return;
+    cap_pos_t pos;
+    memset(&pos, 0, sizeof pos);
+    if (atomic_load_explicit(&c->cb_connected, memory_order_acquire) && cb_read_pos(c, &pos)) {
+        cap_transport_cb(c, t, &pos);
+        return;
+    }
+    if (atomic_load_explicit(&c->cb_required, memory_order_acquire)) {
+        c->skip = 0;
+        c->keep = 0;
+        return;
+    }
+#ifdef TRIB_CAPTURE_DEBUG
+    c->dbg_use_cb = 0;
+#endif
     int playing = t->playing && t->bpm > 0.0 && t->ppq >= 0.0 && t->frames > 0;
     int prev_playing = c->play_active;
     int play_started = playing && !prev_playing;
@@ -1353,6 +1866,9 @@ int cap_status(const cap_t *c, char *buf, int n) {
     if (!c || !buf || n < 2) return 0;
     int st = atomic_load_explicit(&c->status, memory_order_acquire);
     int err = atomic_load_explicit(&c->err, memory_order_relaxed);
+    if (st == CAP_IDLE && atomic_load_explicit(&c->cb_required, memory_order_acquire)
+        && !atomic_load_explicit(&c->cb_connected, memory_order_acquire))
+        return snprintf(buf, n, "Needs Clip Bridge");
     if (st == CAP_ARMED) return snprintf(buf, n, "Armed");
     if (st == CAP_RECORDING) {
         unsigned one = atomic_load_explicit(&c->bar_frames, memory_order_relaxed);

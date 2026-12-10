@@ -517,7 +517,17 @@ int main(void) {
         int i, same = 1;
         check(e->song_pos != 0, "transport hook is present");
         e->get_param(a, "cap_status", st, 64);
-        check(!strcmp(st, "Idle"), "capture starts idle");
+        check(!strcmp(st, "Needs Clip Bridge"), "capture reports Needs Clip Bridge without socket");
+        e->set_param(b, "cap_dir", "/tmp/opfix-cap");
+        e->set_param(b, "cap_arm", "1");
+        e->get_param(b, "cap_status", st, 64);
+        check(!strcmp(st, "Needs Clip Bridge"), "arm does nothing when Clip Bridge is absent");
+        cap_set_cb_socket(((probe_t *)a)->cap, NULL);
+        cap_set_require_cb(((probe_t *)a)->cap, 0);
+        cap_set_cb_socket(((probe_t *)b)->cap, NULL);
+        cap_set_require_cb(((probe_t *)b)->cap, 0);
+        e->get_param(a, "cap_status", st, 64);
+        check(!strcmp(st, "Idle"), "capture starts idle when Clip Bridge requirement disabled");
         e->get_param(a, "cap_path", path, sizeof path);
         check(!strcmp(path, "/media/EOS_DIGITAL/Tributary Captures"),
               "capture folder follows the drive the plugin loaded from");
@@ -530,7 +540,6 @@ int main(void) {
         e->set_param(a, "active", "1");
         e->set_param(b, "active", "1");
         atomic_store(&g_w, 4000);
-        e->set_param(b, "cap_dir", "/tmp/opfix-cap");
         e->set_param(b, "cap_arm", "1");
         e->get_param(b, "cap_status", st, 64);
         check(!strcmp(st, "Armed"), "arm waits for the bar");
@@ -688,6 +697,8 @@ int main(void) {
             e->set_param(rc, "cap_dir", cap_dir);
             e->set_param(rc, "cap_len", "0"); /* 1 bar */
             e->set_param(rc, "cap_latency", "0");
+            cap_set_cb_socket(rp->cap, NULL);
+            cap_set_require_cb(rp->cap, 0);
             cap_set_rate(rp->cap, 44100);
 
             /* Take 1: Arm with "1", record, save. */

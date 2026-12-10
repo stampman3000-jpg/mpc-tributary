@@ -47,7 +47,7 @@ The switch names follow the connected device. Maps for Digitakt, Digitakt II, Di
 
 ## Capture
 
-The second tab records the selected outputs for 1, 2, 4, 8, or 16 bars and writes a 24-bit WAV. It starts on a bar from the MPC clock, then waits out the monitoring spare (470 samples, about 11 ms) so the file sits with sequenced material. [Capture controls and file locations](CAPTURE.md)
+The second tab records the selected outputs for 1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, or 128 bars and writes a 24-bit 48 kHz WAV. Capture requires [MPC Clip Bridge](https://github.com/stampman3000-jpg/mpc-clip-bridge) on MPC OS `3.10.1.12` so it can lock step 1 to the MPC's real 960-PPQ sequencer clock (the VST2 host's `ppqPos` wraps early by a varying amount and cannot locate step 1 reliably). [Capture controls and file locations](CAPTURE.md)
 
 ## Install
 

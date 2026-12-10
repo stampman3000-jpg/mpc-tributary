@@ -55,7 +55,20 @@ typedef struct {
     double cycle_start;
     double cycle_end;
     int frames;
+    uint64_t block_ts_us; /* 0 = sample CLOCK_MONOTONIC inside cap_transport() */
 } cap_time_t;
+
+/* Clip Bridge POS snapshot (960 PPQ, CLOCK_MONOTONIC microseconds). */
+typedef struct {
+    int playing;
+    double bpm;
+    int numer;
+    int denom;
+    int64_t seq_tick;
+    int64_t seq_len;
+    uint64_t ts_us;
+    uint32_t epoch;
+} cap_pos_t;
 
 typedef struct cap cap_t;
 
@@ -67,6 +80,10 @@ void cap_destroy(cap_t *c);
 
 void cap_set_tag(cap_t *c, const char *device_name);
 void cap_set_override(cap_t *c, const char *folder);
+void cap_set_cb_socket(cap_t *c, const char *path);
+void cap_set_require_cb(cap_t *c, int required);
+void cap_push_pos(cap_t *c, const cap_pos_t *pos);
+int cap_cb_connected(const cap_t *c);
 void cap_set_latency(cap_t *c, int samples);
 int cap_set_sync_ms(cap_t *c, int ms);
 int cap_sync_ms(const cap_t *c);

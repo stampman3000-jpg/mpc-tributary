@@ -2079,7 +2079,8 @@ static int get_param(void *inst, const char *key, char *buf, int buf_len) {
         unsigned r = atomic_load_explicit(&g_rev, memory_order_relaxed);
         unsigned st = P->cap ? (unsigned)cap_code(P->cap) : 0u;
         unsigned arm = P->cap ? (unsigned)cap_arm_on(P->cap) : 0u;
-        return snprintf(buf, buf_len, "%u:%u:%u", r, st, arm);
+        unsigned cb = P->cap ? (unsigned)cap_cb_connected(P->cap) : 0u;
+        return snprintf(buf, buf_len, "%u:%u:%u:%u", r, st, arm, cb);
     }
     named = named_switch(key);
     if (named >= 0) {
@@ -2386,6 +2387,7 @@ void tributary_host_time(void *inst, double ppq, double bpm, int playing, int fr
     t.cycle_start = cycle_start;
     t.cycle_end = cycle_end;
     t.frames = frames;
+    t.block_ts_us = 0;
     cap_transport(P->cap, &t);
 }
 

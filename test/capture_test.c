@@ -5,10 +5,15 @@
 #include "../src/capture.h"
 
 #include <math.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 static int failures = 0;
@@ -122,11 +127,52 @@ static int read_wav(const char *path, int16_t **lr, int *frames) {
 
 static cap_t *fresh(const char *dir, int bars_index, int latency) {
     cap_t *c = cap_create(NULL);
+    cap_set_cb_socket(c, NULL);
+    cap_set_require_cb(c, 0);
     cap_set_override(c, dir);
     cap_set_tag(c, "DN2");
     cap_set_len_index(c, bars_index);
     cap_set_latency(c, latency);
     return c;
+}
+
+typedef struct {
+    int srv_fd;
+    volatile int stop;
+    int polls_served;
+} fake_cb_srv_t;
+
+static void *fake_cb_srv_main(void *arg) {
+    fake_cb_srv_t *s = arg;
+    while (!s->stop) {
+        struct pollfd pfd = { s->srv_fd, POLLIN, 0 };
+        if (poll(&pfd, 1, 50) <= 0) continue;
+        int cfd = accept(s->srv_fd, NULL, NULL);
+        if (cfd < 0) continue;
+        char buf[256];
+        while (!s->stop) {
+            struct pollfd cpfd = { cfd, POLLIN, 0 };
+            if (poll(&cpfd, 1, 50) <= 0) continue;
+            ssize_t n = recv(cfd, buf, sizeof buf - 1, 0);
+            if (n <= 0) break;
+            buf[n] = '\0';
+            if (strstr(buf, "POS")) {
+                struct timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                uint64_t us = (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+                char resp[512];
+                int len = snprintf(resp, sizeof resp,
+                    "TRANSPORT playing=1 rec=0 bpm=120.00 ts_num=4 ts_den=4 seq_tick=%d seq_len=7680 ts_us=%llu epoch=1\n"
+                    "CLIP col=0 row=0 state=4 tick=0 len=7680 loop_len=0\n"
+                    "END count=1\n",
+                    (s->polls_served * 12) % 7680, (unsigned long long)us);
+                if (send(cfd, resp, (size_t)len, 0) <= 0) break;
+                s->polls_served++;
+            }
+        }
+        close(cfd);
+    }
+    return NULL;
 }
 
 static int sample_of(double ppq, double target, double bpm) {
@@ -1035,6 +1081,182 @@ int main(void) {
         check(st == CAP_ERROR && !strcmp(status, "Error: could not save"),
               "a missing folder is an error, not a crashed take");
         cap_destroy(c);
+    }
+
+    {
+        /* Clip Bridge missing socket: status says Needs Clip Bridge, Arm does nothing,
+         * and playing host ppq does not trigger any fallback take. */
+        cap_t *c = cap_create(NULL);
+        cap_set_cb_socket(c, "/tmp/tributary-no-such-cb.sock");
+        cap_set_override(c, dir);
+        cap_status(c, status, sizeof status);
+        check(!strcmp(status, "Needs Clip Bridge") && cap_arm(c) == -1 && cap_code(c) == CAP_IDLE,
+              "missing Clip Bridge socket reports Needs Clip Bridge and refuses Arm");
+        feed(c, 0.0, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, 0, tone);
+        cap_status(c, status, sizeof status);
+        check(!strcmp(status, "Needs Clip Bridge"),
+              "missing Clip Bridge never silently falls back to host ppq");
+        cap_destroy(c);
+    }
+
+    {
+        /* Clip Bridge fake POS source with +-3 ms poll jitter + early-wrapping host ppq
+         * (0.856, 0.866, 1.39 beats early) + mid-loop arm points. Step-1 click must land
+         * within 1 ms (<= 44 frames at 44.1 kHz) of frame 0 after Sync + buffer offsets. */
+        double early_beats[3] = { 0.856, 0.866, 1.39 };
+        int arm_blocks[4] = { 80, 220, 380, 520 };
+        uint32_t rng = 0x51a7beefu;
+        int all_ok = 1;
+        for (int ei = 0; ei < 3; ei++) {
+            double host_wrap_pos = 8.0 - early_beats[ei];
+            for (int ai = 0; ai < 4; ai++) {
+                cap_t *c = cap_create(NULL);
+                cap_set_cb_socket(c, NULL); /* fake POS injected directly, cb_required stays 1 */
+                cap_set_override(c, dir);
+                cap_set_tag(c, "DN2");
+                cap_set_len_index(c, 1); /* 2 bars */
+                int sync_ms = 40;
+                int buf_ms = 25;
+                cap_set_sync_ms(c, sync_ms);
+                uint32_t ring_fill = (uint32_t)cap_sync_frames(buf_ms, CAP_SR);
+                int total_delay = cap_sync_frames(sync_ms + buf_ms, CAP_SR);
+                const uint64_t t0_us = 10000000ULL;
+                const uint64_t loop_us = 4000000ULL; /* 2 bars at 120 BPM = 4.0 s */
+                const double us_per_tick = 60000000.0 / (120.0 * 960.0);
+                double host_ppq = 0.0;
+                int k = 0, armed = 0, st = CAP_IDLE;
+                for (int b = 0; b < 4000; b++) {
+                    st = cap_code(c);
+                    if (st == CAP_SAVED || st == CAP_ERROR || st == CAP_CANCELLED) break;
+                    if (st == CAP_RECORDING && !cap_arm_on(c)) break;
+                    uint64_t blk_us = t0_us + (uint64_t)llround((double)k * 1000000.0 / (double)CAP_SR);
+                    /* Inject a POS poll every block (~5.8 ms) with +-3 ms timestamp jitter
+                     * relative to the true musical seq_tick at blk_us. */
+                    rng = rng * 1664525u + 1013904223u;
+                    int jit_us = (int)((rng >> 8) % 6001u) - 3000; /* -3000..+3000 us */
+                    uint64_t in_loop_us = (blk_us - t0_us) % loop_us;
+                    cap_pos_t pos;
+                    memset(&pos, 0, sizeof pos);
+                    pos.playing = 1;
+                    pos.bpm = 120.0;
+                    pos.numer = 4;
+                    pos.denom = 4;
+                    pos.seq_len = 7680;
+                    pos.seq_tick = (int64_t)llround((double)in_loop_us / us_per_tick) % 7680;
+                    pos.ts_us = (uint64_t)((int64_t)blk_us + jit_us);
+                    pos.epoch = 1;
+                    cap_push_pos(c, &pos);
+
+                    if (!armed && b == arm_blocks[ai]) {
+                        if (cap_arm(c) != 1) all_ok = 0;
+                        armed = 1;
+                    }
+                    /* True step-1 clicks occur every 176400 frames (4.0 s) + total_delay. */
+                    int16_t buf[512];
+                    for (int i = 0; i < 256; i++) {
+                        int m = (k + i - total_delay) % 176400;
+                        if (m < 0) m += 176400;
+                        int16_t s = (k + i >= total_delay && m < 4) ? 12000 : 10;
+                        buf[i * 2] = s;
+                        buf[i * 2 + 1] = (int16_t)(-s / 2);
+                    }
+                    cap_time_t t;
+                    memset(&t, 0, sizeof t);
+                    t.ppq = host_ppq; t.bpm = 120.0; t.numer = 4; t.denom = 4;
+                    t.bar_start = -1.0; t.playing = 1; t.frames = 256;
+                    t.block_ts_us = blk_us;
+                    cap_transport(c, &t);
+                    cap_note_source(c, buf, 256, ring_fill);
+                    int skip = 0, keep = 0;
+                    cap_take_span(c, 256, &skip, &keep);
+                    if (keep > 0) cap_write(c, buf + (size_t)skip * 2, keep);
+                    k += 256;
+                    /* Deliberately bad early-wrapping host ppq (ignored by Clip Bridge mode). */
+                    host_ppq = step_ppq(host_ppq, 120.0, 256);
+                    if (host_ppq >= host_wrap_pos) host_ppq = 0.0;
+                }
+                st = cap_wait(c, 4000);
+                int16_t *lr = NULL;
+                int n = 0;
+                int want = (int)cap_length_frames(2, 4, 4, 120.0);
+                int first_click = -1;
+                if (st == CAP_SAVED && read_wav(cap_last_file(c), &lr, &n) == 0 && n == want) {
+                    for (int i = 0; i < n && i < 400; i++)
+                        if (lr[i * 2] >= 10000) { first_click = i; break; }
+                    if (first_click < 0) {
+                        /* Also check if click landed slightly before 0 (end of loop). */
+                        for (int i = n - 44; i < n; i++)
+                            if (lr[i * 2] >= 10000) { first_click = n - i; break; }
+                    }
+                }
+                if (st != CAP_SAVED || n != want || first_click < 0 || first_click > 44)
+                    all_ok = 0;
+                free(lr);
+                cap_destroy(c);
+            }
+        }
+        check(all_ok,
+              "Clip Bridge POS (+-3 ms jitter, early-wrapping host ppq, mid-loop arms) lands click 0 within 1 ms");
+#ifdef TRIB_CAPTURE_DEBUG
+        {
+            char dpath[1024];
+            snprintf(dpath, sizeof dpath, "%s/capture-debug.txt", dir);
+            FILE *df = fopen(dpath, "rb");
+            char dbuf[16384];
+            size_t dn = 0;
+            if (df) {
+                fseek(df, 0, SEEK_END);
+                long sz = ftell(df);
+                long off = sz > (long)(sizeof dbuf - 1) ? sz - (long)(sizeof dbuf - 1) : 0;
+                fseek(df, off, SEEK_SET);
+                dn = fread(dbuf, 1, sizeof dbuf - 1, df);
+                fclose(df);
+            }
+            dbuf[dn] = '\0';
+            check(strstr(dbuf, "source=clipbridge") != NULL
+                  && strstr(dbuf, "step1_us=") != NULL
+                  && strstr(dbuf, "block_ts_us=") != NULL
+                  && strstr(dbuf, "chosen_start_sample=") != NULL
+                  && strstr(dbuf, "poll_jitter_us") != NULL
+                  && strstr(dbuf, "pos_samples=") != NULL,
+                  "debug build logs Clip Bridge step1, block_ts, jitter stats, and POS samples");
+        }
+#endif
+    }
+
+    {
+        /* Real temporary Unix domain socket speaking Clip Bridge Protocol v2 POS reply. */
+        char sock_path[128];
+        snprintf(sock_path, sizeof sock_path, "%s/cb.sock", dir);
+        unlink(sock_path);
+        int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+        struct sockaddr_un sa;
+        memset(&sa, 0, sizeof sa);
+        sa.sun_family = AF_UNIX;
+        snprintf(sa.sun_path, sizeof sa.sun_path, "%s", sock_path);
+        int bound = (srv >= 0 && bind(srv, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(srv, 2) == 0);
+        if (bound) {
+            fake_cb_srv_t st_srv = { srv, 0, 0 };
+            pthread_t th;
+            pthread_create(&th, NULL, fake_cb_srv_main, &st_srv);
+            cap_t *c = cap_create(NULL);
+            cap_set_override(c, dir);
+            cap_set_cb_socket(c, sock_path);
+            for (int w = 0; w < 100 && !cap_cb_connected(c); w++) usleep(10000);
+            cap_status(c, status, sizeof status);
+            check(cap_cb_connected(c) == 1 && !strcmp(status, "Idle") && cap_arm(c) == 1,
+                  "Unix socket Clip Bridge server connects, polls POS, and enables Arm");
+            cap_cancel(c);
+            cap_destroy(c);
+            st_srv.stop = 1;
+            shutdown(srv, SHUT_RDWR);
+            close(srv);
+            pthread_join(th, NULL);
+            unlink(sock_path);
+        } else {
+            if (srv >= 0) close(srv);
+            check(0, "Unix socket Clip Bridge server setup");
+        }
     }
 
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");

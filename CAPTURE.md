@@ -2,7 +2,7 @@
 
 The second tab on Tributary. It records the sound already playing on this track, for a whole number of bars, and writes a wav you can load yourself. It does not drop the file onto a pad. The monitoring on the track keeps playing while it records and while it saves.
 
-This is not on the MPC yet. The computer checks are below. The last section is what to listen for once a build is installed.
+> **Requires [MPC Clip Bridge](https://github.com/stampman3000-jpg/mpc-clip-bridge) on MPC OS `3.10.1.12`.** Capture reads the MPC's real 960-PPQ sequence playhead (`POS` over `/run/mpc-ext.sock`) because the VST2 host's `ppqPos` wraps early by a varying amount and cannot reliably locate step 1. Without Clip Bridge installed, the status line shows **Needs Clip Bridge** and Arm does nothing.
 
 ## The knobs
 
@@ -45,9 +45,7 @@ The machine names are short: Digitone II is `DN2`, Digitakt II is `DT2`, Syntakt
 
 ## How the timing works
 
-The clock is the MPC's, once per audio block. Not the screen, and not the clock on the wall. The block says where the playhead is, the tempo, and whether it is playing. A fuller clock also has the time signature, the bar start, and the loop points. That is the same set the official MPC host reports. The Akai SDK describes it in the host contract, and its `host-sim` tool is how an SDK plugin is exercised on the computer. Tributary is not built with that SDK. The capture tests feed those same fields in directly.
-
-The open-mpc wrapper used to build Tributary only forwards the playhead, the tempo, and playing, and only if the build has `HAS_SONG_POS`. Until a wrapper also forwards the meter, Capture counts **4/4**. A 3/4 project would be the wrong length. The computer test does check 3/4 when the meter is passed in.
+Capture connects to [MPC Clip Bridge](https://github.com/stampman3000-jpg/mpc-clip-bridge) (`/run/mpc-ext.sock`, Protocol v2) on a background thread and polls `POS` every ~6 ms while armed or recording (zero socket I/O on the audio or UI thread). Each `POS` reply carries `seq_tick` (960 PPQ), `seq_len`, `bpm`, `ts_num`/`ts_den`, `playing`, and a `CLOCK_MONOTONIC` timestamp `ts_us`. Capture averages `ts_us - seq_tick * (60e6 / (bpm * 960))` to remove polling jitter, maps the next step 1 to the exact host sample via `CLOCK_MONOTONIC` block timestamps, and then waits out `Sync` + the measured USB ring buffer delay. If Clip Bridge is unavailable, Capture shows **Needs Clip Bridge** and refuses to arm rather than falling back to `ppqPos`.
 
 The file starts **470 samples** after the bar line. That is the monitoring spare: 512 Digitone samples at 48 kHz, which is 470 samples at the MPC's 44.1 kHz, about 11 ms. The spare is that long so a 256-sample MPC block does not run out of Digitone audio. The sound that belongs on the bar arrives that late. Starting the file then puts beat 1 at the start of the wav, in line with something you sequenced on the MPC. `HEAR_LAG` in `src/probe.c` is 512.
 
