@@ -86,6 +86,9 @@ void cap_cancel(cap_t *c);
 /* Audio thread. No allocation, no file, no lock. */
 void cap_transport(cap_t *c, const cap_time_t *t);
 void cap_audio(cap_t *c, const int16_t *lr, int frames);
+/* Observe the live source stream (even while armed) to detect when MIDI-start
+ * audio begins arriving and to track the USB ring fill level. */
+void cap_note_source(cap_t *c, const int16_t *lr, int frames, uint32_t ring_behind);
 /* The output samples of this block that belong in the take. Clears them
  * so a later render in the same host block can take the rest. */
 void cap_take_span(cap_t *c, int frames, int *skip, int *keep);

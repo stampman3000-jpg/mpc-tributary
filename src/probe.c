@@ -1959,12 +1959,13 @@ static void set_param(void *inst, const char *key, const char *val) {
         }
     } else if (!strcmp(key, "cap_arm")) {
         int on = atof(val) > 0.5;
-        if (on && !P->cap_arm_held && P->cap) {
+        if (on && P->cap && !cap_arm_on(P->cap)) {
             const tb_dev *d = tb_current();
             cap_set_tag(P->cap, d && d->name ? d->name : "");
             cap_arm(P->cap);
+            atomic_fetch_add_explicit(&g_rev, 1, memory_order_relaxed);
         }
-        P->cap_arm_held = on;
+        P->cap_arm_held = P->cap ? cap_arm_on(P->cap) : 0;
     } else if (!strcmp(key, "cap_src")) {
         if (P->cap) cap_set_source(P->cap, (int)atof(val));
     } else if (!strcmp(key, "cap_dest")) {
@@ -2045,8 +2046,12 @@ static int get_param(void *inst, const char *key, char *buf, int buf_len) {
     const char *src = NULL;
     int named;
     if (!P || !key || !buf || buf_len < 2) return 0;
-    if (!strcmp(key, "display_rev"))
-        return snprintf(buf, buf_len, "%u", atomic_load_explicit(&g_rev, memory_order_relaxed));
+    if (!strcmp(key, "display_rev")) {
+        unsigned r = atomic_load_explicit(&g_rev, memory_order_relaxed);
+        unsigned st = P->cap ? (unsigned)cap_code(P->cap) : 0u;
+        unsigned arm = P->cap ? (unsigned)cap_arm_on(P->cap) : 0u;
+        return snprintf(buf, buf_len, "%u:%u:%u", r, st, arm);
+    }
     named = named_switch(key);
     if (named >= 0) {
         src_tag(named, buf, buf_len);
@@ -2329,6 +2334,7 @@ static void render(void *inst, int16_t *out_lr, int frames) {
             }
         }
         (void)cap_rp; (void)cap_rf;
+        if (P->cap) cap_note_source(P->cap, out_lr, frames, behind);
         cap_push(P, out_lr, frames, 1, cap_rp, cap_rf, step);
     }
 }

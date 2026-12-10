@@ -694,6 +694,87 @@ int main(void) {
     }
 
     {
+        /* MIDI-start silence reproduction: armed while stopped, then play starts
+         * at ppq 0.0 with 1.457 s (64,254 frames at 44.1k) of exact digital zeros
+         * before Digitone audio begins. Capture must wait for non-zero audio and
+         * start on the next bar line (beat 4.0) with zero leading zeros. */
+        cap_t *c = fresh(dir, 0, 0);
+        int16_t zeros[512];
+        int16_t *lr = NULL;
+        int n = 0;
+        int k = 0;
+        int st = CAP_IDLE;
+        memset(zeros, 0, sizeof zeros);
+        /* Transport stopped before arming. */
+        feed(c, 0.0, 120.0, 4, 4, -1, 0, 0, 0, 0, 256, 0, tone);
+        cap_arm(c);
+        double ppq = 0.0;
+        const int silent_frames = 64254; /* 1.457 s at 44.1 kHz */
+        for (int b = 0; b < 5000; b++) {
+            st = cap_code(c);
+            if (st == CAP_SAVED || st == CAP_ERROR || st == CAP_CANCELLED) break;
+            if (st == CAP_RECORDING && !cap_arm_on(c)) break;
+            cap_time_t t;
+            memset(&t, 0, sizeof t);
+            t.ppq = ppq; t.bpm = 120.0; t.numer = 4; t.denom = 4;
+            t.bar_start = -1.0; t.playing = 1; t.frames = 256;
+            cap_transport(c, &t);
+            if (k + 256 <= silent_frames) {
+                cap_audio(c, zeros, 256);
+            } else {
+                int16_t buf[512];
+                for (int i = 0; i < 256; i++) {
+                    int16_t s = (k + i < silent_frames) ? 0 : tone(k + i);
+                    buf[i * 2] = s;
+                    buf[i * 2 + 1] = (int16_t)(-s / 2);
+                }
+                cap_audio(c, buf, 256);
+            }
+            k += 256;
+            ppq = step_ppq(ppq, 120.0, 256);
+        }
+        st = cap_wait(c, 4000);
+        int want = (int)cap_length_frames(1, 4, 4, 120.0);
+        int bar1_start = sample_of(0.0, 4.0, 120.0);
+        check(st == CAP_SAVED && read_wav(cap_last_file(c), &lr, &n) == 0 && n == want
+              && lr[0] == tone(bar1_start) && lr[0] != 0,
+              "armed while stopped waits past 1.457 s MIDI-start silence and aligns beat 1 to frame 0");
+        free(lr);
+        cap_destroy(c);
+    }
+
+    {
+        /* Armed while already playing starts on the very next bar line with
+         * beat 1 lined up to frame 0 within one block. */
+        cap_t *c = fresh(dir, 0, 0);
+        int16_t *lr = NULL;
+        int n = 0;
+        double ppq = 3.5;
+        int k = 0;
+        feed(c, ppq, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, k, tone);
+        k += 256;
+        ppq = step_ppq(ppq, 120.0, 256);
+        cap_arm(c);
+        int target_sample = k + sample_of(ppq, 4.0, 120.0);
+        int st = CAP_IDLE;
+        for (int b = 0; b < 5000; b++) {
+            st = cap_code(c);
+            if (st == CAP_SAVED || st == CAP_ERROR || st == CAP_CANCELLED) break;
+            if (st == CAP_RECORDING && !cap_arm_on(c)) break;
+            feed(c, ppq, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, k, tone);
+            k += 256;
+            ppq = step_ppq(ppq, 120.0, 256);
+        }
+        st = cap_wait(c, 4000);
+        int want = (int)cap_length_frames(1, 4, 4, 120.0);
+        check(st == CAP_SAVED && read_wav(cap_last_file(c), &lr, &n) == 0 && n == want
+              && lr[0] == tone(target_sample),
+              "armed while playing aligns beat 1 with frame 0 on the next bar line");
+        free(lr);
+        cap_destroy(c);
+    }
+
+    {
         /* Plain 4-bar (16-beat) looping sequence at 120 BPM, 256-frame blocks,
          * with realistic MPC One 960-PPQN tick quantization jitter, recorded at
          * 1, 4, and 8 bars. */

@@ -672,6 +672,76 @@ int main(void) {
         }
         check(ok, "all 12 Bars steps round-trip through cap_len and state save/reload");
     }
+    {
+        /* Re-arming via set_param("cap_arm", "1") with NO "0" sent in between
+         * must work after Saved, Error, and Cancelled, and drop cap_arm back to 0. */
+        char cap_dir[] = "/tmp/tributary-rearm-XXXXXX";
+        if (mkdtemp(cap_dir)) {
+            void *rc = e->create(NULL);
+            probe_t *rp = (probe_t *)rc;
+            char f1[1024], f2[1024], arm_s[16], rev1[32], rev2[32];
+            int16_t dummy[512];
+            for (int i = 0; i < 256; i++) {
+                dummy[i * 2] = (int16_t)(1000 + i);
+                dummy[i * 2 + 1] = (int16_t)(-1000 - i);
+            }
+            e->set_param(rc, "cap_dir", cap_dir);
+            e->set_param(rc, "cap_len", "0"); /* 1 bar */
+            e->set_param(rc, "cap_latency", "0");
+            cap_set_rate(rp->cap, 44100);
+
+            /* Take 1: Arm with "1", record, save. */
+            e->set_param(rc, "cap_arm", "1");
+            e->get_param(rc, "display_rev", rev1, sizeof rev1);
+            double ppq = 0.0;
+            for (int b = 0; b < 400; b++) {
+                if (cap_code(rp->cap) == CAP_SAVED) break;
+                if (cap_code(rp->cap) == CAP_RECORDING && !cap_arm_on(rp->cap)) break;
+                e->song_pos(rc, ppq, 120.0, 1, 256);
+                cap_audio(rp->cap, dummy, 256);
+                ppq += 256.0 * 120.0 / (60.0 * 44100.0);
+            }
+            check(cap_wait(rp->cap, 4000) == CAP_SAVED, "re-arm test: first take saves");
+            snprintf(f1, sizeof f1, "%s", cap_last_file(rp->cap));
+            e->get_param(rc, "cap_arm", arm_s, sizeof arm_s);
+            e->get_param(rc, "display_rev", rev2, sizeof rev2);
+            check(!strcmp(arm_s, "0") && strcmp(rev1, rev2) != 0,
+                  "after Saved, cap_arm drops to 0 and display_rev advances");
+
+            /* Take 2: Press Arm ("1") with NO "0" sent in between. */
+            e->set_param(rc, "cap_arm", "1");
+            check(cap_code(rp->cap) == CAP_ARMED,
+                  "pressing Arm again after Saved (no 0 sent) re-arms");
+            ppq = 0.0;
+            for (int b = 0; b < 400; b++) {
+                if (cap_code(rp->cap) == CAP_SAVED) break;
+                if (cap_code(rp->cap) == CAP_RECORDING && !cap_arm_on(rp->cap)) break;
+                e->song_pos(rc, ppq, 120.0, 1, 256);
+                cap_audio(rp->cap, dummy, 256);
+                ppq += 256.0 * 120.0 / (60.0 * 44100.0);
+            }
+            check(cap_wait(rp->cap, 4000) == CAP_SAVED, "re-arm test: second take saves");
+            snprintf(f2, sizeof f2, "%s", cap_last_file(rp->cap));
+            check(f1[0] && f2[0] && strcmp(f1, f2) != 0,
+                  "second take writes a new, distinct WAV file");
+
+            /* Re-arm after Error (stop mid-take), no "0" sent. */
+            e->set_param(rc, "cap_arm", "1");
+            e->song_pos(rc, 0.0, 120.0, 1, 256);
+            e->song_pos(rc, 0.01, 120.0, 0, 256); /* CAP_ERR_STOP */
+            check(cap_code(rp->cap) == CAP_ERROR, "stop mid-take sets CAP_ERROR");
+            e->set_param(rc, "cap_arm", "1");
+            check(cap_code(rp->cap) == CAP_ARMED, "pressing Arm after Error re-arms");
+
+            /* Re-arm after Cancel, no "0" sent. */
+            e->set_param(rc, "cap_cancel", "1");
+            check(cap_code(rp->cap) == CAP_CANCELLED, "cancel sets CAP_CANCELLED");
+            e->set_param(rc, "cap_arm", "1");
+            check(cap_code(rp->cap) == CAP_ARMED, "pressing Arm after Cancel re-arms");
+
+            e->destroy(rc);
+        }
+    }
 
     e->destroy(inst);
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");
