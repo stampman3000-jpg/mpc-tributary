@@ -8,7 +8,7 @@ This is not on the MPC yet. The computer checks are below. The last section is w
 
 Q-links come in fours. First page:
 
-1. **Bars** — 1, 2, 4, 8, or 16. It starts on 4.
+1. **Bars** — 1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, or 128. It starts on 4.
 2. **Arm** — turn it on. The line says **Armed**. Nothing is written yet. When the MPC is playing, the take starts on the next bar.
 3. **Folder** — where the wav goes. The line under the status is the full path. It starts on **card**.
 
@@ -56,7 +56,9 @@ The wav is **24-bit stereo, 48 kHz**. The Digitone's samples are 16-bit, so the 
 
 If the tempo changes during the take, or you hit stop, or the playhead jumps into the middle of a bar, the take is thrown away and the status says why. A jump back to the loop start is kept, so a take can cross the MPC loop. If the wrapper did not say where the loop is, a jump from one bar line back to an earlier bar line is treated as that loop. A jump that lands in the middle of a bar is thrown away.
 
-The longest take that fits in the buffer is about 64 seconds. Arm grabs that memory, not the audio block. The wav is written by a side thread after the last sample.
+The longest take is 128 bars at 60 BPM (about 8.5 minutes). Arm allocates a fixed 2 MB streaming ring buffer, not the audio block, and the side thread streams 24-bit wav samples to disk while the take runs.
+
+Compile with `-DTRIB_CAPTURE_DEBUG` to record a transport ring buffer and write `capture-debug.txt` in the capture folder whenever `Error: transport moved` fires (off in release builds).
 
 ## What the computer already checked
 

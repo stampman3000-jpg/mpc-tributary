@@ -120,6 +120,8 @@ typedef struct {
     char v[TXT], dev[TXT], claim[TXT], rel[TXT], mid[TXT], logst[TXT];
     cap_t *cap;
     int cap_arm_held;
+    int cap_len_owned;
+    int legacy_bars_pending;
     atomic_int level; /* 0-100. 100 is the old full sum of the switches that are on. */
     atomic_int meter; /* loudest sample of that sum, 0-32767, for the screen bar */
     int meter_shown;
@@ -1823,13 +1825,22 @@ static int state_field(const char **p, unsigned long *out, int base, unsigned lo
 /* Write the state line. A length of 0 tells the wrapper "no chunk", which is
  * also the answer when the caller's buffer cannot hold the whole line. */
 static int state_save(probe_t *P, char *buf, int buf_len) {
-    char line[32];
-    int n;
+    char line[48];
+    int n, bars;
     if (!P || !buf || buf_len < 2) return 0;
-    n = snprintf(line, sizeof line, "T1 %d %u %x",
-                 atomic_load_explicit(&P->level, memory_order_relaxed),
-                 P->active ? 1u : 0u,
-                 (unsigned)atomic_load_explicit(&P->mix, memory_order_relaxed));
+    bars = P->cap ? cap_bars(P->cap) : 4;
+    if (bars != 4) {
+        n = snprintf(line, sizeof line, "T2 %d %u %x %d",
+                     atomic_load_explicit(&P->level, memory_order_relaxed),
+                     P->active ? 1u : 0u,
+                     (unsigned)atomic_load_explicit(&P->mix, memory_order_relaxed),
+                     bars);
+    } else {
+        n = snprintf(line, sizeof line, "T1 %d %u %x",
+                     atomic_load_explicit(&P->level, memory_order_relaxed),
+                     P->active ? 1u : 0u,
+                     (unsigned)atomic_load_explicit(&P->mix, memory_order_relaxed));
+    }
     if (n < 0 || n >= buf_len) return 0;
     memcpy(buf, line, (size_t)n + 1);
     return n;
@@ -1855,6 +1866,8 @@ static int state_load_legacy(probe_t *P, const char *val) {
     P->saw_source = 1;
     P->mix_owned = 1;
     P->switches_live = 0;
+    P->cap_len_owned = 0;
+    P->legacy_bars_pending = 1;
     pthread_mutex_lock(&P->lock);
     mix_label(m, P->rel, TXT);
     pthread_mutex_unlock(&P->lock);
@@ -1870,17 +1883,24 @@ static int state_load_legacy(probe_t *P, const char *val) {
  * copy re-points it like a switch press, and an inactive copy asks for
  * nothing. */
 static int state_load(probe_t *P, const char *val) {
-    unsigned long version, level, active, mix;
+    unsigned long version, level, active, mix, bars = 4;
     const char *p = val;
     uint32_t m;
     if (!P || !val) return 0;
     if (*p != 'T') return state_load_legacy(P, val);
     p++;
     if (!state_num(&p, &version, 10, 99)) return 0; /* the version sits hard against the T */
-    if (version != 1) return 0; /* a line from a later version is refused whole */
+    if (version != 1 && version != 2) return 0; /* a line from a later version is refused whole */
     if (!state_field(&p, &level, 10, 100)) return 0;
     if (!state_field(&p, &active, 10, 1)) return 0;
     if (!state_field(&p, &mix, 16, 0xFFFFFFFFul)) return 0;
+    if (version == 2) {
+        int valid = 0;
+        if (!state_field(&p, &bars, 10, 128)) return 0;
+        for (int i = 0; i < CAP_BAR_COUNT; i++)
+            if ((unsigned long)cap_bars_for_index(i) == bars) { valid = 1; break; }
+        if (!valid) return 0;
+    }
     if (*p != '\0') return 0;
     atomic_store_explicit(&P->level, (int)level, memory_order_relaxed);
     m = (uint32_t)mix;
@@ -1890,6 +1910,14 @@ static int state_load(probe_t *P, const char *val) {
      * main on top of them and a later SOURCE write must not replace them. */
     P->saw_source = 1;
     P->mix_owned = 1;
+    if (version == 2) {
+        if (P->cap) cap_set_bars(P->cap, (int)bars);
+        P->cap_len_owned = 1;
+        P->legacy_bars_pending = 0;
+    } else {
+        P->cap_len_owned = 0;
+        P->legacy_bars_pending = 1;
+    }
     pthread_mutex_lock(&P->lock);
     mix_label(m, P->rel, TXT);
     pthread_mutex_unlock(&P->lock);
@@ -1916,7 +1944,19 @@ static void set_param(void *inst, const char *key, const char *val) {
         if (g > 100) g = 100;
         atomic_store_explicit(&P->level, g, memory_order_relaxed);
     } else if (!strcmp(key, "cap_len")) {
-        if (P->cap) cap_set_len_index(P->cap, (int)atof(val));
+        if (P->cap) {
+            int idx = (int)atof(val);
+            if (!P->switches_live && P->cap_len_owned) {
+                /* Keep the exact bars restored from the T2 chunk. */
+            } else if (!P->switches_live && P->legacy_bars_pending) {
+                P->legacy_bars_pending = 0;
+                cap_set_len_index(P->cap, cap_legacy_replayed_index(idx));
+            } else {
+                P->cap_len_owned = 0;
+                P->legacy_bars_pending = 0;
+                cap_set_len_index(P->cap, idx);
+            }
+        }
     } else if (!strcmp(key, "cap_arm")) {
         int on = atof(val) > 0.5;
         if (on && !P->cap_arm_held && P->cap) {

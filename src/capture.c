@@ -19,10 +19,17 @@
 #include <stdatomic.h>
 
 #define CAP_PATH 1024
-#define CAP_DBG_N 16
+/* Fixed 2 MB SPSC streaming ring buffer (524,288 stereo int16 frames = 10.9 s at 48 kHz). */
+#define CAP_RING_FRAMES (512u * 1024u)
+#define CAP_RING_MASK (CAP_RING_FRAMES - 1u)
+#ifdef TRIB_CAPTURE_DEBUG
+#define CAP_DBG_N 24
+#define CAP_DBG_TAIL 8
+#endif
 
 enum { ST_IDLE = 0, ST_ARMED, ST_DELAY, ST_REC, ST_SAVING };
 
+#ifdef TRIB_CAPTURE_DEBUG
 typedef struct {
     double ppq;
     double expect;
@@ -36,14 +43,17 @@ typedef struct {
     int mode;
     int valid;
 } cap_dbg_t;
+#endif
 
-static const int k_bars[5] = { 1, 2, 4, 8, 16 };
+static const int k_bars[CAP_BAR_COUNT] = { 1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128 };
 
 struct cap {
     pthread_t thread;
     int thread_on;
     atomic_int quit;
-    atomic_int job;
+    atomic_uint take_id;
+    atomic_int take_abort;
+    atomic_int writer_busy;
     atomic_int mode;
     atomic_int status;
     atomic_int err;
@@ -58,7 +68,9 @@ struct cap {
     atomic_uint bar_frames;
     atomic_int bpm_milli;
     atomic_int show_bars;
-    int16_t *buf;
+    int16_t *ring;
+    atomic_uint ring_r;
+    atomic_uint ring_w;
     int skip, keep;
     int rec_left;
     int delay_left;
@@ -77,13 +89,16 @@ struct cap {
     int job_bars;
     int rate;
     int job_rate;
+#ifdef TRIB_CAPTURE_DEBUG
     cap_dbg_t dbg_ring[CAP_DBG_N];
     int dbg_pos;
     int dbg_count;
+    int dbg_tail;
     cap_dbg_t dbg_snap[CAP_DBG_N];
     int dbg_snap_n;
     char dbg_dir[CAP_PATH];
     atomic_int dbg_job;
+#endif
 };
 
 static long long length_at(int bars, int numer, int denom, double bpm, int rate) {
@@ -101,13 +116,34 @@ long long cap_length_frames(int bars, int numer, int denom, double bpm) {
 
 static int bars_of(int index) {
     if (index < 0) index = 0;
-    if (index > 4) index = 4;
+    if (index >= CAP_BAR_COUNT) index = CAP_BAR_COUNT - 1;
     return k_bars[index];
 }
 
 static int index_of_bars(int bars) {
-    for (int i = 0; i < 5; i++) if (k_bars[i] == bars) return i;
-    return 2;
+    for (int i = 0; i < CAP_BAR_COUNT; i++) if (k_bars[i] == bars) return i;
+    return 3; /* default: 4 bars */
+}
+
+int cap_bars_for_index(int index) {
+    return bars_of(index);
+}
+
+int cap_legacy_len_index(int old_index) {
+    static const int map[5] = { 0, 1, 3, 7, 8 }; /* 1, 2, 4, 8, 16 bars */
+    if (old_index < 0) old_index = 0;
+    if (old_index > 4) old_index = 4;
+    return map[old_index];
+}
+
+int cap_legacy_replayed_index(int replayed_index) {
+    /* Old 5-option normalized positions (0, 0.25, 0.5, 0.75, 1.0) quantize to
+     * 0, 3, 6, 8, 11 under 12 options. Index 3 stays 3 (4 bars) so new default
+     * projects are never shifted; 0, 6, 8, 11 map back to 1, 4, 8, 16 bars. */
+    if (replayed_index == 6) return 3;
+    if (replayed_index == 8) return 7;
+    if (replayed_index == 11) return 8;
+    return replayed_index;
 }
 
 static int recording(const cap_t *c) {
@@ -120,8 +156,14 @@ static void set_err(cap_t *c, int err) {
     c->rec_left = 0;
     c->delay_left = 0;
     c->last_valid = 0;
-    c->dbg_pos = 0;
-    c->dbg_count = 0;
+#ifdef TRIB_CAPTURE_DEBUG
+    if (err != CAP_ERR_MOVE) {
+        c->dbg_pos = 0;
+        c->dbg_count = 0;
+        c->dbg_tail = 0;
+    }
+#endif
+    atomic_store_explicit(&c->take_abort, 1, memory_order_release);
     atomic_store_explicit(&c->err, err, memory_order_relaxed);
     atomic_store_explicit(&c->mode, ST_IDLE, memory_order_release);
     atomic_store_explicit(&c->status, CAP_ERROR, memory_order_release);
@@ -307,6 +349,22 @@ int cap_set_len_index(cap_t *c, int index) {
     return index_of_bars(atomic_load_explicit(&c->bars, memory_order_relaxed));
 }
 
+int cap_set_bars(cap_t *c, int bars) {
+    if (!c) return 4;
+    if (recording(c)) return atomic_load_explicit(&c->bars, memory_order_relaxed);
+    for (int i = 0; i < CAP_BAR_COUNT; i++) {
+        if (k_bars[i] == bars) {
+            atomic_store_explicit(&c->bars, bars, memory_order_relaxed);
+            return bars;
+        }
+    }
+    return atomic_load_explicit(&c->bars, memory_order_relaxed);
+}
+
+int cap_bars(const cap_t *c) {
+    return c ? atomic_load_explicit(&c->bars, memory_order_relaxed) : 4;
+}
+
 int cap_set_source(cap_t *c, int index) {
     if (!c) return 0;
     if (index < 0) index = 0;
@@ -331,6 +389,7 @@ int cap_set_auto(cap_t *c, int on) {
     return on ? 1 : 0;
 }
 
+#ifdef TRIB_CAPTURE_DEBUG
 static const char *mode_name(int mode) {
     switch (mode) {
     case ST_IDLE: return "IDLE";
@@ -374,36 +433,101 @@ static void write_debug_dump(cap_t *c) {
     }
     fclose(f);
 }
+#endif
+
+static int write_wav_header(FILE *f, uint32_t frames, uint32_t rate) {
+    uint32_t data_bytes = frames * 6u;
+    uint32_t byterate = rate * 6u;
+    uint8_t hdr[44];
+    memset(hdr, 0, sizeof hdr);
+    memcpy(hdr, "RIFF", 4);
+    hdr[4] = (uint8_t)(36u + data_bytes);
+    hdr[5] = (uint8_t)((36u + data_bytes) >> 8);
+    hdr[6] = (uint8_t)((36u + data_bytes) >> 16);
+    hdr[7] = (uint8_t)((36u + data_bytes) >> 24);
+    memcpy(hdr + 8, "WAVEfmt ", 8);
+    hdr[16] = 16;
+    hdr[20] = 1;
+    hdr[22] = 2;
+    hdr[24] = (uint8_t)rate; hdr[25] = (uint8_t)(rate >> 8);
+    hdr[26] = (uint8_t)(rate >> 16); hdr[27] = (uint8_t)(rate >> 24);
+    hdr[28] = (uint8_t)byterate; hdr[29] = (uint8_t)(byterate >> 8);
+    hdr[30] = (uint8_t)(byterate >> 16); hdr[31] = (uint8_t)(byterate >> 24);
+    hdr[32] = 6;
+    hdr[34] = 24;
+    memcpy(hdr + 36, "data", 4);
+    hdr[40] = (uint8_t)data_bytes; hdr[41] = (uint8_t)(data_bytes >> 8);
+    hdr[42] = (uint8_t)(data_bytes >> 16); hdr[43] = (uint8_t)(data_bytes >> 24);
+    return fwrite(hdr, 1, 44, f) == 44 ? 0 : -1;
+}
+
+static int drain_ring_chunk(cap_t *c, FILE *f, uint32_t *written, uint32_t total) {
+    uint32_t r = atomic_load_explicit(&c->ring_r, memory_order_relaxed);
+    uint32_t w = atomic_load_explicit(&c->ring_w, memory_order_acquire);
+    uint32_t avail = w - r;
+    if (avail == 0) return 0;
+    uint8_t chunk[6 * 256];
+    while (avail > 0 && *written < total) {
+        uint32_t n = avail > 256u ? 256u : avail;
+        uint32_t rem = total - *written;
+        if (n > rem) n = rem;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t pos = (r + i) & CAP_RING_MASK;
+            for (int ch = 0; ch < 2; ch++) {
+                int32_t s = (int32_t)c->ring[pos * 2u + (uint32_t)ch] << 8;
+                uint8_t *d = chunk + (i * 2u + (uint32_t)ch) * 3u;
+                d[0] = (uint8_t)s;
+                d[1] = (uint8_t)(s >> 8);
+                d[2] = (uint8_t)(s >> 16);
+            }
+        }
+        if (fwrite(chunk, 6, n, f) != n) return -1;
+        r += n;
+        *written += n;
+        avail -= n;
+        atomic_store_explicit(&c->ring_r, r, memory_order_release);
+    }
+    return 1;
+}
 
 static void *writer_main(void *arg) {
     cap_t *c = arg;
+    uint32_t seen_id = 0;
     for (;;) {
+#ifdef TRIB_CAPTURE_DEBUG
         if (atomic_load_explicit(&c->dbg_job, memory_order_acquire) == 1) {
             write_debug_dump(c);
             atomic_store_explicit(&c->dbg_job, 0, memory_order_release);
             continue;
         }
-        if (atomic_load_explicit(&c->quit, memory_order_acquire)
-            && atomic_load_explicit(&c->job, memory_order_acquire) != 1)
-            break;
-        if (atomic_load_explicit(&c->job, memory_order_acquire) != 1) {
-            struct timespec ts = { 0, 5 * 1000 * 1000 };
+#endif
+        uint32_t cur_id = atomic_load_explicit(&c->take_id, memory_order_acquire);
+        if (cur_id == seen_id) {
+            if (atomic_load_explicit(&c->quit, memory_order_acquire)) break;
+            struct timespec ts = { 0, 2 * 1000 * 1000 };
             nanosleep(&ts, NULL);
             continue;
         }
-        uint32_t frames = atomic_load_explicit(&c->filled, memory_order_acquire);
+        seen_id = cur_id;
+        atomic_store_explicit(&c->writer_busy, 1, memory_order_release);
+
+        uint32_t total = atomic_load_explicit(&c->total, memory_order_acquire);
         int bpm = atomic_load_explicit(&c->bpm_milli, memory_order_acquire);
         int bars = c->job_bars;
+        uint32_t rate = c->job_rate >= 8000 ? (uint32_t)c->job_rate : (uint32_t)CAP_SR;
         char dir[CAP_PATH];
         char tag[8];
         snprintf(dir, sizeof dir, "%s", c->job_dir);
         snprintf(tag, sizeof tag, "%s", c->job_tag);
+
         int rc = -1;
+        int aborted = 0;
         char path[CAP_PATH];
         path[0] = '\0';
-        if (frames > 0 && dir[0] && bpm > 0 && bars > 0) {
-            if (mkdir(dir, 0755) != 0 && errno != EEXIST) rc = -1;
-            else {
+        FILE *f = NULL;
+
+        if (total > 0 && dir[0] && bpm > 0 && bars > 0) {
+            if (mkdir(dir, 0755) == 0 || errno == EEXIST) {
                 time_t now = time(NULL);
                 struct tm tm;
                 localtime_r(&now, &tm);
@@ -414,7 +538,7 @@ static void *writer_main(void *arg) {
                 if (bpm_i < 1) bpm_i = 1;
                 if (bpm_i > 999) bpm_i = 999;
                 if (bars_i < 1) bars_i = 1;
-                if (bars_i > 16) bars_i = 16;
+                if (bars_i > 128) bars_i = 128;
                 size_t dl = strlen(dir);
                 int named = 0;
                 for (int n = 0; n < 1000 && !named; n++) {
@@ -422,81 +546,75 @@ static void *writer_main(void *arg) {
                     int nw = n == 0
                         ? snprintf(leaf, sizeof leaf, "%s_%dbpm_%dbars_%s.wav", tag, bpm_i, bars_i, stamp)
                         : snprintf(leaf, sizeof leaf, "%s_%dbpm_%dbars_%s-%d.wav", tag, bpm_i, bars_i, stamp, n + 1);
-                    if (nw < 1 || nw >= (int)sizeof leaf || dl + 1u + (size_t)nw >= sizeof path) {
-                        rc = -1;
+                    if (nw < 1 || nw >= (int)sizeof leaf || dl + 1u + (size_t)nw >= sizeof path)
                         break;
-                    }
                     memcpy(path, dir, dl);
                     path[dl] = '/';
                     memcpy(path + dl + 1, leaf, (size_t)nw + 1u);
                     if (access(path, F_OK) != 0) named = 1;
                 }
-                if (!named) rc = -1;
-                FILE *f = !named ? NULL : fopen(path, "wb");
-                if (!f) rc = -1;
-                else {
-                    uint32_t data_bytes = frames * 6u;
-                    uint8_t hdr[44];
-                    memset(hdr, 0, sizeof hdr);
-                    memcpy(hdr, "RIFF", 4);
-                    hdr[4] = (uint8_t)(36u + data_bytes);
-                    hdr[5] = (uint8_t)((36u + data_bytes) >> 8);
-                    hdr[6] = (uint8_t)((36u + data_bytes) >> 16);
-                    hdr[7] = (uint8_t)((36u + data_bytes) >> 24);
-                    memcpy(hdr + 8, "WAVEfmt ", 8);
-                    hdr[16] = 16;
-                    hdr[20] = 1;
-                    hdr[22] = 2;
-                    uint32_t rate = c->job_rate >= 8000 ? (uint32_t)c->job_rate : (uint32_t)CAP_SR;
-                    uint32_t byterate = rate * 6u;
-                    hdr[24] = (uint8_t)rate; hdr[25] = (uint8_t)(rate >> 8);
-                    hdr[26] = (uint8_t)(rate >> 16); hdr[27] = (uint8_t)(rate >> 24);
-                    hdr[28] = (uint8_t)byterate; hdr[29] = (uint8_t)(byterate >> 8);
-                    hdr[30] = (uint8_t)(byterate >> 16); hdr[31] = (uint8_t)(byterate >> 24);
-                    hdr[32] = 6;
-                    hdr[34] = 24;
-                    memcpy(hdr + 36, "data", 4);
-                    hdr[40] = (uint8_t)data_bytes; hdr[41] = (uint8_t)(data_bytes >> 8);
-                    hdr[42] = (uint8_t)(data_bytes >> 16); hdr[43] = (uint8_t)(data_bytes >> 24);
-                    rc = fwrite(hdr, 1, 44, f) == 44 ? 0 : -1;
-                    const int16_t *p = c->buf;
-                    uint32_t left = frames;
-                    uint8_t chunk[6 * 256];
-                    while (rc == 0 && left) {
-                        uint32_t n = left > 256 ? 256 : left;
-                        for (uint32_t i = 0; i < n; i++) {
-                            for (int ch = 0; ch < 2; ch++) {
-                                int32_t s = (int32_t)p[i * 2 + ch] << 8;
-                                uint8_t *d = chunk + (i * 2 + ch) * 3;
-                                d[0] = (uint8_t)s;
-                                d[1] = (uint8_t)(s >> 8);
-                                d[2] = (uint8_t)(s >> 16);
-                            }
-                        }
-                        if (fwrite(chunk, 6, n, f) != n) rc = -1;
-                        p += n * 2;
-                        left -= n;
-                    }
-                    if (fclose(f) != 0) rc = -1;
-                    if (rc != 0) unlink(path);
+                if (named) f = fopen(path, "wb");
+                if (f) rc = write_wav_header(f, total, rate);
+            }
+        }
+
+        uint32_t written = 0;
+        while (rc == 0) {
+            if (atomic_load_explicit(&c->take_abort, memory_order_acquire)
+                || atomic_load_explicit(&c->quit, memory_order_acquire)) {
+                aborted = 1;
+                break;
+            }
+            int dr = drain_ring_chunk(c, f, &written, total);
+            if (dr < 0) { rc = -1; break; }
+            if (written >= total) break;
+            if (dr == 0) {
+                int m = atomic_load_explicit(&c->mode, memory_order_acquire);
+                if (m == ST_SAVING) {
+                    /* Final pass after ST_SAVING in case ring_w advanced before check. */
+                    dr = drain_ring_chunk(c, f, &written, total);
+                    if (dr < 0) { rc = -1; break; }
+                    if (written >= total || dr == 0) break;
+                } else if (m == ST_IDLE) {
+                    aborted = 1;
+                    break;
+                } else {
+                    struct timespec ts = { 0, 1000 * 1000 };
+                    nanosleep(&ts, NULL);
                 }
             }
         }
-        if (rc == 0) {
-            snprintf(c->file, sizeof c->file, "%s", path);
-            atomic_store_explicit(&c->err, CAP_ERR_NONE, memory_order_relaxed);
-            atomic_store_explicit(&c->status, CAP_SAVED, memory_order_release);
-            if (atomic_load_explicit(&c->auto_rearm, memory_order_relaxed))
-                atomic_store_explicit(&c->rearm, 1, memory_order_release);
-            else
-                atomic_store_explicit(&c->rearm, 0, memory_order_release);
-        } else {
-            atomic_store_explicit(&c->err, CAP_ERR_DISK, memory_order_relaxed);
-            atomic_store_explicit(&c->status, CAP_ERROR, memory_order_release);
-            atomic_store_explicit(&c->rearm, 0, memory_order_release);
+
+        if (f) {
+            if (!aborted && rc == 0 && written == total) {
+                if (fseek(f, 0, SEEK_SET) != 0 || write_wav_header(f, written, rate) != 0)
+                    rc = -1;
+            } else if (!aborted) {
+                rc = -1;
+            }
+            if (fclose(f) != 0) rc = -1;
+            if (aborted || rc != 0) unlink(path);
         }
-        atomic_store_explicit(&c->mode, ST_IDLE, memory_order_release);
-        atomic_store_explicit(&c->job, 0, memory_order_release);
+
+        if (!aborted) {
+            if (rc == 0) {
+                snprintf(c->file, sizeof c->file, "%s", path);
+                atomic_store_explicit(&c->err, CAP_ERR_NONE, memory_order_relaxed);
+                atomic_store_explicit(&c->status, CAP_SAVED, memory_order_release);
+                if (atomic_load_explicit(&c->auto_rearm, memory_order_relaxed))
+                    atomic_store_explicit(&c->rearm, 1, memory_order_release);
+                else
+                    atomic_store_explicit(&c->rearm, 0, memory_order_release);
+            } else if (!atomic_load_explicit(&c->take_abort, memory_order_acquire)) {
+                atomic_store_explicit(&c->err, CAP_ERR_DISK, memory_order_relaxed);
+                atomic_store_explicit(&c->status, CAP_ERROR, memory_order_release);
+                atomic_store_explicit(&c->rearm, 0, memory_order_release);
+            }
+            atomic_store_explicit(&c->writer_busy, 0, memory_order_release);
+            atomic_store_explicit(&c->mode, ST_IDLE, memory_order_release);
+        } else {
+            atomic_store_explicit(&c->writer_busy, 0, memory_order_release);
+        }
     }
     return NULL;
 }
@@ -519,9 +637,9 @@ int cap_arm(cap_t *c) {
         return -1;
     }
     ensure_folder(c);
-    if (!c->buf) {
-        c->buf = malloc((size_t)CAP_MAX_FRAMES * 2u * sizeof(int16_t));
-        if (!c->buf) {
+    if (!c->ring) {
+        c->ring = malloc((size_t)CAP_RING_FRAMES * 2u * sizeof(int16_t));
+        if (!c->ring) {
             set_err(c, CAP_ERR_DISK);
             return -1;
         }
@@ -529,6 +647,10 @@ int cap_arm(cap_t *c) {
     if (ensure_thread(c) != 0) {
         set_err(c, CAP_ERR_DISK);
         return -1;
+    }
+    for (int wait = 0; wait < 100 && atomic_load_explicit(&c->writer_busy, memory_order_acquire); wait++) {
+        struct timespec ts = { 0, 5 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
     }
     snprintf(c->job_dir, sizeof c->job_dir, "%s", dir);
     snprintf(c->job_tag, sizeof c->job_tag, "%s", c->tag[0] ? c->tag : "EL");
@@ -539,8 +661,14 @@ int cap_arm(cap_t *c) {
     c->rec_left = 0;
     c->delay_left = 0;
     c->last_valid = 0;
+#ifdef TRIB_CAPTURE_DEBUG
     c->dbg_pos = 0;
     c->dbg_count = 0;
+    c->dbg_tail = 0;
+#endif
+    atomic_store_explicit(&c->ring_r, 0, memory_order_relaxed);
+    atomic_store_explicit(&c->ring_w, 0, memory_order_relaxed);
+    atomic_store_explicit(&c->take_abort, 0, memory_order_relaxed);
     atomic_store_explicit(&c->filled, 0, memory_order_relaxed);
     atomic_store_explicit(&c->rearm, 0, memory_order_relaxed);
     atomic_store_explicit(&c->err, CAP_ERR_NONE, memory_order_relaxed);
@@ -557,8 +685,12 @@ void cap_cancel(cap_t *c) {
     c->rec_left = 0;
     c->delay_left = 0;
     c->last_valid = 0;
+#ifdef TRIB_CAPTURE_DEBUG
     c->dbg_pos = 0;
     c->dbg_count = 0;
+    c->dbg_tail = 0;
+#endif
+    atomic_store_explicit(&c->take_abort, 1, memory_order_release);
     atomic_store_explicit(&c->rearm, 0, memory_order_relaxed);
     atomic_store_explicit(&c->mode, ST_IDLE, memory_order_release);
     atomic_store_explicit(&c->status, CAP_CANCELLED, memory_order_release);
@@ -580,13 +712,14 @@ cap_t *cap_create(const char *data_dir) {
 
 void cap_destroy(cap_t *c) {
     if (!c) return;
+    atomic_store_explicit(&c->take_abort, 1, memory_order_release);
     atomic_store_explicit(&c->mode, ST_IDLE, memory_order_release);
     if (c->thread_on) {
         atomic_store_explicit(&c->quit, 1, memory_order_release);
         pthread_join(c->thread, NULL);
         c->thread_on = 0;
     }
-    free(c->buf);
+    free(c->ring);
     free(c);
 }
 
@@ -625,6 +758,7 @@ static void note_block(cap_t *c, const cap_time_t *t) {
     c->last_valid = 1;
 }
 
+#ifdef TRIB_CAPTURE_DEBUG
 static void dbg_record(cap_t *c, const cap_time_t *t, int mode, int playing,
                        int has_expect, double expect, double hop) {
     cap_dbg_t *e = &c->dbg_ring[c->dbg_pos];
@@ -654,6 +788,7 @@ static void dbg_trigger(cap_t *c) {
     memcpy(c->dbg_dir, c->job_dir, sizeof c->dbg_dir);
     atomic_store_explicit(&c->dbg_job, 1, memory_order_release);
 }
+#endif
 
 static int is_wrap(const cap_t *c, const cap_time_t *t, double hop) {
     /* Allow one host block plus small MPC playhead jitter (~0.05 beat, well
@@ -700,6 +835,9 @@ static int begin_take(cap_t *c, const cap_time_t *t, int boundary) {
                           memory_order_relaxed);
     atomic_store_explicit(&c->bpm_milli, (int)llround(t->bpm * 1000.0), memory_order_relaxed);
     atomic_store_explicit(&c->filled, 0, memory_order_relaxed);
+    atomic_store_explicit(&c->ring_r, 0, memory_order_relaxed);
+    atomic_store_explicit(&c->ring_w, 0, memory_order_relaxed);
+    atomic_store_explicit(&c->take_abort, 0, memory_order_relaxed);
     c->rec_left = (int)len;
     int start = boundary + latency;
     if (start < t->frames) {
@@ -715,6 +853,7 @@ static int begin_take(cap_t *c, const cap_time_t *t, int boundary) {
         atomic_store_explicit(&c->mode, ST_DELAY, memory_order_release);
     }
     atomic_store_explicit(&c->status, CAP_RECORDING, memory_order_release);
+    atomic_fetch_add_explicit(&c->take_id, 1u, memory_order_release);
     return 1;
 }
 
@@ -725,10 +864,20 @@ void cap_transport(cap_t *c, const cap_time_t *t) {
     c->keep = 0;
     if (mode == ST_SAVING) return;
     if (mode == ST_IDLE) {
+#ifdef TRIB_CAPTURE_DEBUG
+        if (c->dbg_tail > 0) {
+            int pl = t->playing && t->bpm > 0.0 && t->ppq >= 0.0 && t->frames > 0;
+            dbg_record(c, t, mode, pl, 0, 0.0, 0.0);
+            if (--c->dbg_tail == 0) dbg_trigger(c);
+        }
+#endif
         if (atomic_exchange_explicit(&c->rearm, 0, memory_order_acq_rel)) {
             c->last_valid = 0;
+#ifdef TRIB_CAPTURE_DEBUG
             c->dbg_pos = 0;
             c->dbg_count = 0;
+            c->dbg_tail = 0;
+#endif
             atomic_store_explicit(&c->mode, ST_ARMED, memory_order_release);
             atomic_store_explicit(&c->status, CAP_ARMED, memory_order_release);
             mode = ST_ARMED;
@@ -740,7 +889,9 @@ void cap_transport(cap_t *c, const cap_time_t *t) {
 
     int playing = t->playing && t->bpm > 0.0 && t->ppq >= 0.0 && t->frames > 0;
     if (!playing) {
+#ifdef TRIB_CAPTURE_DEBUG
         dbg_record(c, t, mode, 0, 0, 0.0, 0.0);
+#endif
         if (mode == ST_DELAY || mode == ST_REC) set_err(c, CAP_ERR_STOP);
         else c->last_valid = 0;
         return;
@@ -750,7 +901,9 @@ void cap_transport(cap_t *c, const cap_time_t *t) {
         double expect = c->last_ppq + (double)c->last_frames * c->last_bpm
                         / (60.0 * (double)CAP_SR);
         double hop = t->ppq - expect;
+#ifdef TRIB_CAPTURE_DEBUG
         dbg_record(c, t, mode, 1, 1, expect, hop);
+#endif
         /* The MPC's playhead wanders by about a thousandth of a beat every
          * block, and a tempo nudge can tug it back by a few hundredths.
          * A step inside one beat is still this playhead. A bigger step is
@@ -759,14 +912,19 @@ void cap_transport(cap_t *c, const cap_time_t *t) {
             if (!is_wrap(c, t, hop)) {
                 if (mode == ST_ARMED) c->last_valid = 0;
                 else {
+#ifdef TRIB_CAPTURE_DEBUG
+                    c->dbg_tail = CAP_DBG_TAIL;
                     dbg_trigger(c);
+#endif
                     set_err(c, CAP_ERR_MOVE);
                     return;
                 }
             }
         }
     } else {
+#ifdef TRIB_CAPTURE_DEBUG
         dbg_record(c, t, mode, 1, 0, 0.0, 0.0);
+#endif
     }
 
     if (mode == ST_DELAY || mode == ST_REC) {
@@ -843,14 +1001,26 @@ void cap_write(cap_t *c, const int16_t *lr, int frames) {
     uint32_t total = atomic_load_explicit(&c->total, memory_order_relaxed);
     if (filled >= total) return;
     if (filled + (uint32_t)frames > total) frames = (int)(total - filled);
-    if (frames < 1 || !c->buf) return;
-    memcpy(c->buf + (size_t)filled * 2u, lr, (size_t)frames * 2u * sizeof(int16_t));
+    if (frames < 1 || !c->ring) return;
+    uint32_t r = atomic_load_explicit(&c->ring_r, memory_order_acquire);
+    uint32_t w = atomic_load_explicit(&c->ring_w, memory_order_relaxed);
+    if (CAP_RING_FRAMES - (w - r) < (uint32_t)frames) {
+        set_err(c, CAP_ERR_DISK);
+        return;
+    }
+    uint32_t pos = w & CAP_RING_MASK;
+    uint32_t first = CAP_RING_FRAMES - pos;
+    if (first > (uint32_t)frames) first = (uint32_t)frames;
+    memcpy(c->ring + (size_t)pos * 2u, lr, (size_t)first * 2u * sizeof(int16_t));
+    uint32_t second = (uint32_t)frames - first;
+    if (second > 0)
+        memcpy(c->ring, lr + (size_t)first * 2u, (size_t)second * 2u * sizeof(int16_t));
+    atomic_store_explicit(&c->ring_w, w + (uint32_t)frames, memory_order_release);
     filled += (uint32_t)frames;
     c->rec_left -= frames;
     atomic_store_explicit(&c->filled, filled, memory_order_release);
     if (c->rec_left < 1 || filled >= total) {
         atomic_store_explicit(&c->mode, ST_SAVING, memory_order_release);
-        atomic_store_explicit(&c->job, 1, memory_order_release);
     }
 }
 
@@ -859,7 +1029,7 @@ int cap_source(const cap_t *c) {
     return c ? atomic_load_explicit(&c->source, memory_order_relaxed) : 0;
 }
 int cap_len_index(const cap_t *c) {
-    if (!c) return 2;
+    if (!c) return 3;
     return index_of_bars(atomic_load_explicit(&c->bars, memory_order_relaxed));
 }
 int cap_dest(const cap_t *c) {
@@ -922,7 +1092,12 @@ int cap_wait(cap_t *c, int ms) {
         int st = atomic_load_explicit(&c->status, memory_order_acquire);
         int mode = atomic_load_explicit(&c->mode, memory_order_acquire);
         if (st == CAP_SAVED || st == CAP_ERROR || st == CAP_CANCELLED) {
-            if (mode != ST_SAVING && atomic_load_explicit(&c->dbg_job, memory_order_acquire) == 0)
+            if (mode != ST_SAVING
+                && atomic_load_explicit(&c->writer_busy, memory_order_acquire) == 0
+#ifdef TRIB_CAPTURE_DEBUG
+                && atomic_load_explicit(&c->dbg_job, memory_order_acquire) == 0
+#endif
+                )
                 return st;
         }
         struct timespec ts = { 0, step * 1000 * 1000 };

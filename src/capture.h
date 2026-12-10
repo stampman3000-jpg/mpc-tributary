@@ -8,8 +8,10 @@
 #include <stdint.h>
 
 #define CAP_SR 44100
-/* Longest take: 16 bars of 4/4 at 60 BPM. 64 seconds, about 11 MB of samples. */
-#define CAP_MAX_FRAMES (16 * 4 * CAP_SR)
+/* Longest take: 128 bars of 4/4 at 60 BPM at 48 kHz (512 seconds, ~147 MB WAV).
+ * Samples stream to disk through a fixed 2 MB ring buffer so RAM stays flat. */
+#define CAP_MAX_FRAMES (128 * 4 * 48000)
+#define CAP_BAR_COUNT 12
 
 /* Monitoring sits this many Digitone frames (48 kHz) behind the newest sample.
  * probe.c's HEAR_LAG must stay the same number. At 44.1 kHz that wait is
@@ -67,6 +69,11 @@ void cap_set_latency(cap_t *c, int samples);
 void cap_set_drive(cap_t *c, const char *data_dir);
 
 int cap_set_len_index(cap_t *c, int index);
+int cap_set_bars(cap_t *c, int bars);
+int cap_bars_for_index(int index);
+int cap_bars(const cap_t *c);
+int cap_legacy_len_index(int old_index);
+int cap_legacy_replayed_index(int replayed_index);
 int cap_set_source(cap_t *c, int index);
 int cap_set_dest(cap_t *c, int index);
 int cap_set_auto(cap_t *c, int on);

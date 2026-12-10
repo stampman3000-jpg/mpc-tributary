@@ -131,8 +131,39 @@ int main(void) {
     check(cap_length_frames(4, 4, 4, 120.0) == 352800, "4 bars at 120 is 352800 samples");
     check(cap_length_frames(1, 4, 4, 120.0) == 88200, "1 bar at 120 is 88200 samples");
     check(cap_length_frames(2, 3, 4, 120.0) == 132300, "2 bars of 3/4 at 120 is 132300 samples");
-    check(cap_length_frames(16, 4, 4, 60.0) == CAP_MAX_FRAMES, "16 bars at 60 is the cap");
-    check(cap_length_frames(16, 4, 4, 59.0) > CAP_MAX_FRAMES, "16 bars at 59 is over the cap");
+    check(cap_length_frames(128, 4, 4, 60.0) <= CAP_MAX_FRAMES, "128 bars at 60 fits under the cap");
+    check(cap_length_frames(128, 4, 4, 50.0) > CAP_MAX_FRAMES, "128 bars at 50 is over the cap");
+
+    {
+        static const int want[CAP_BAR_COUNT] = { 1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128 };
+        cap_t *c = cap_create(NULL);
+        int order_ok = 1;
+        check(cap_bars(c) == 4 && cap_len_index(c) == 3, "bars defaults to 4 (index 3)");
+        for (int i = 0; i < CAP_BAR_COUNT; i++) {
+            int got_idx = cap_set_len_index(c, i);
+            if (got_idx != i || cap_bars(c) != want[i] || cap_bars_for_index(i) != want[i])
+                order_ok = 0;
+        }
+        check(order_ok, "bars steps through 1,2,3,4,5,6,7,8,16,32,64,128 in exact order");
+        check(cap_set_len_index(c, -1) == 0 && cap_bars(c) == 1, "negative bars index clamps to 1");
+        check(cap_set_len_index(c, 99) == CAP_BAR_COUNT - 1 && cap_bars(c) == 128,
+              "high bars index clamps to 128");
+        check(cap_set_bars(c, 32) == 32 && cap_len_index(c) == 9, "cap_set_bars sets valid values");
+        check(cap_set_bars(c, 9) == 32 && cap_bars(c) == 32, "cap_set_bars ignores invalid values");
+        check(cap_bars_for_index(cap_legacy_len_index(0)) == 1
+              && cap_bars_for_index(cap_legacy_len_index(1)) == 2
+              && cap_bars_for_index(cap_legacy_len_index(2)) == 4
+              && cap_bars_for_index(cap_legacy_len_index(3)) == 8
+              && cap_bars_for_index(cap_legacy_len_index(4)) == 16,
+              "old 5-entry bars indices map to the same bar counts");
+        check(cap_bars_for_index(cap_legacy_replayed_index(0)) == 1
+              && cap_bars_for_index(cap_legacy_replayed_index(3)) == 4
+              && cap_bars_for_index(cap_legacy_replayed_index(6)) == 4
+              && cap_bars_for_index(cap_legacy_replayed_index(8)) == 8
+              && cap_bars_for_index(cap_legacy_replayed_index(11)) == 16,
+              "old host-replayed normalized bars indices map sensibly");
+        cap_destroy(c);
+    }
 
     {
         cap_t *c = cap_create("/media/EOS_DIGITAL/VST2 Plugins/johnny - VST - Tributary");
@@ -227,7 +258,7 @@ int main(void) {
 
     {
         int start = CAP_LATENCY_SAMPLES;
-        cap_t *c = fresh(dir, 2, CAP_LATENCY_SAMPLES);
+        cap_t *c = fresh(dir, 3, CAP_LATENCY_SAMPLES);
         int16_t *lr = NULL;
         int n = 0;
         char first[1024];
@@ -257,7 +288,7 @@ int main(void) {
     {
         g_sine_period = 352800;
         g_sine_start = sample_of(3.9, 4.0, 120.0);
-        cap_t *c = fresh(dir, 2, 0);
+        cap_t *c = fresh(dir, 3, 0);
         int16_t *lr = NULL;
         int n = 0;
         cap_arm(c);
@@ -292,19 +323,21 @@ int main(void) {
     }
 
     {
-        cap_t *c = fresh(dir, 4, 0);
+        cap_t *c = fresh(dir, 11, 0);
+        cap_set_rate(c, 48000);
         cap_arm(c);
         feed(c, 0.0, 60.0, 4, 4, -1, 1, 0, 0, 0, 128, 0, tone);
         cap_status(c, status, sizeof status);
-        check(!strcmp(status, "Recording 1/16"), "16 bars at 60 is accepted");
+        check(!strcmp(status, "Recording 1/128"), "128 bars at 60 (48 kHz) is accepted");
         cap_cancel(c);
         cap_destroy(c);
-        c = fresh(dir, 4, 0);
+        c = fresh(dir, 11, 0);
+        cap_set_rate(c, 48000);
         cap_arm(c);
         feed(c, 0.0, 59.0, 4, 4, -1, 1, 0, 0, 0, 128, 0, tone);
         cap_status(c, status, sizeof status);
         check(!strcmp(status, "Error: too long") && cap_last_file(c)[0] == '\0',
-              "slower than 60 BPM at 16 bars is refused");
+              "slower than 60 BPM at 128 bars (48 kHz) is refused");
         cap_destroy(c);
     }
 
@@ -465,18 +498,22 @@ int main(void) {
         cap_wait(c, 4000);
         {
             char dbg_path[1024];
+            snprintf(dbg_path, sizeof dbg_path, "%s/capture-debug.txt", dir);
+#ifdef TRIB_CAPTURE_DEBUG
             char dbg_buf[4096];
             size_t got = 0;
-            FILE *f;
-            snprintf(dbg_path, sizeof dbg_path, "%s/capture-debug.txt", dir);
-            f = fopen(dbg_path, "rb");
+            FILE *f = fopen(dbg_path, "rb");
             if (f) {
                 got = fread(dbg_buf, 1, sizeof dbg_buf - 1, f);
                 dbg_buf[got] = '\0';
                 fclose(f);
             }
             check(f != NULL && strstr(dbg_buf, "CAP_ERR_MOVE") && strstr(dbg_buf, "3.750000"),
-                  "transport moved writes capture-debug.txt with the recent blocks");
+                  "transport moved writes capture-debug.txt when TRIB_CAPTURE_DEBUG is enabled");
+#else
+            check(access(dbg_path, F_OK) != 0,
+                  "release build does not write capture-debug.txt");
+#endif
         }
         cap_destroy(c);
     }
