@@ -62,6 +62,7 @@ struct cap {
     atomic_int dest;
     atomic_int auto_rearm;
     atomic_int latency;
+    atomic_int sync_ms;
     atomic_int rearm;
     atomic_uint filled;
     atomic_uint total;
@@ -110,9 +111,13 @@ struct cap {
     int dbg_start_boundary;
     uint32_t dbg_start_ring_behind;
     uint32_t dbg_first_audio_frames;
+    int dbg_sync_ms;
+    int dbg_sync_host_frames;
+    int dbg_sync_file_frames;
     uint32_t dbg_leading_zeros;
     uint32_t dbg_total_zeros;
     int dbg_saw_nonzero;
+    int dbg_first_onset_frame;
 #endif
 };
 
@@ -378,11 +383,36 @@ void cap_set_override(cap_t *c, const char *folder) {
     if (folder) snprintf(c->override, sizeof c->override, "%s", folder);
 }
 
+int cap_sync_frames(int ms, int rate) {
+    if (ms < 0) ms = 0;
+    if (ms > CAP_MAX_SYNC_MS) ms = CAP_MAX_SYNC_MS;
+    if (rate < 8000) rate = CAP_SR;
+    return (int)llround((double)ms * (double)rate / 1000.0);
+}
+
 void cap_set_latency(cap_t *c, int samples) {
     if (!c || recording(c)) return;
     if (samples < 0) samples = 0;
     if (samples > CAP_SR) samples = CAP_SR;
     atomic_store_explicit(&c->latency, samples, memory_order_relaxed);
+    int ms = (int)llround((double)samples * 1000.0 / (double)CAP_SR);
+    if (ms < 0) ms = 0;
+    if (ms > CAP_MAX_SYNC_MS) ms = CAP_MAX_SYNC_MS;
+    atomic_store_explicit(&c->sync_ms, ms, memory_order_relaxed);
+}
+
+int cap_set_sync_ms(cap_t *c, int ms) {
+    if (!c) return CAP_DEFAULT_SYNC_MS;
+    if (ms < 0) ms = 0;
+    if (ms > CAP_MAX_SYNC_MS) ms = CAP_MAX_SYNC_MS;
+    if (recording(c)) return atomic_load_explicit(&c->sync_ms, memory_order_relaxed);
+    atomic_store_explicit(&c->sync_ms, ms, memory_order_relaxed);
+    atomic_store_explicit(&c->latency, cap_sync_frames(ms, CAP_SR), memory_order_relaxed);
+    return ms;
+}
+
+int cap_sync_ms(const cap_t *c) {
+    return c ? atomic_load_explicit(&c->sync_ms, memory_order_relaxed) : CAP_DEFAULT_SYNC_MS;
 }
 
 int cap_set_len_index(cap_t *c, int index) {
@@ -496,6 +526,9 @@ static void write_take_debug(const cap_t *c, const char *dir, const char *wav_pa
     fprintf(f, "usb_ring_fill=%u\n", c->dbg_start_ring_behind);
     fprintf(f, "midi_start_to_audio_frames=%u (%.1f ms at 44.1k)\n",
             c->dbg_first_audio_frames, (double)c->dbg_first_audio_frames * 1000.0 / (double)CAP_SR);
+    fprintf(f, "sync_ms=%d sync_host_frames=%d sync_file_frames=%d\n",
+            c->dbg_sync_ms, c->dbg_sync_host_frames, c->dbg_sync_file_frames);
+    fprintf(f, "first_onset_frame=%d\n", c->dbg_first_onset_frame);
     fprintf(f, "leading_zero_frames=%u\n", c->dbg_leading_zeros);
     fprintf(f, "total_zero_frames=%u\n", c->dbg_total_zeros);
     fprintf(f, "written_frames=%u\n", frames);
@@ -779,7 +812,8 @@ cap_t *cap_create(const char *data_dir) {
     cap_t *c = calloc(1, sizeof *c);
     if (!c) return NULL;
     atomic_store_explicit(&c->bars, 4, memory_order_relaxed);
-    atomic_store_explicit(&c->latency, CAP_LATENCY_SAMPLES, memory_order_relaxed);
+    atomic_store_explicit(&c->sync_ms, CAP_DEFAULT_SYNC_MS, memory_order_relaxed);
+    atomic_store_explicit(&c->latency, cap_sync_frames(CAP_DEFAULT_SYNC_MS, CAP_SR), memory_order_relaxed);
     atomic_store_explicit(&c->status, CAP_IDLE, memory_order_relaxed);
     apply_tag(c, "EL");
     c->rate = CAP_SR;
@@ -928,9 +962,13 @@ static int begin_take(cap_t *c, const cap_time_t *t, int boundary) {
     c->dbg_start_boundary = boundary;
     c->dbg_start_ring_behind = c->src_ring_behind;
     c->dbg_first_audio_frames = c->first_audio_frames;
+    c->dbg_sync_ms = atomic_load_explicit(&c->sync_ms, memory_order_relaxed);
+    c->dbg_sync_host_frames = latency;
+    c->dbg_sync_file_frames = (int)llround((double)latency * (double)rate / (double)CAP_SR);
     c->dbg_leading_zeros = 0;
     c->dbg_total_zeros = 0;
     c->dbg_saw_nonzero = 0;
+    c->dbg_first_onset_frame = -1;
 #endif
     int start = boundary + latency;
     if (start < t->frames) {
@@ -1132,12 +1170,16 @@ void cap_write(cap_t *c, const int16_t *lr, int frames) {
     if (frames < 1 || !c->ring) return;
 #ifdef TRIB_CAPTURE_DEBUG
     for (int i = 0; i < frames; i++) {
-        int z = (lr[i * 2] == 0 && lr[i * 2 + 1] == 0);
+        int l = lr[i * 2];
+        int r_s = lr[i * 2 + 1];
+        int z = (l == 0 && r_s == 0);
         if (z) {
             c->dbg_total_zeros++;
             if (!c->dbg_saw_nonzero) c->dbg_leading_zeros++;
         } else {
             c->dbg_saw_nonzero = 1;
+            if (c->dbg_first_onset_frame < 0 && (l > 256 || l < -256 || r_s > 256 || r_s < -256))
+                c->dbg_first_onset_frame = (int)(filled + (uint32_t)i);
         }
     }
 #endif

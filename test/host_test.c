@@ -742,6 +742,29 @@ int main(void) {
             e->destroy(rc);
         }
     }
+    {
+        /* Sync ms param: default 110, range 0..300, T3 save/reload, old chunks default to 110. */
+        void *a = e->create(NULL);
+        void *b = e->create(NULL);
+        char buf[64], s1[16], s2[16];
+        e->get_param(a, "cap_sync", s1, sizeof s1);
+        check(!strcmp(s1, "110"), "cap_sync defaults to 110 ms");
+        e->set_param(a, "cap_sync", "185");
+        e->set_param(a, "cap_len", "5"); /* 6 bars */
+        e->get_param(a, "state", buf, sizeof buf);
+        check(!strncmp(buf, "T3 ", 3), "non-default cap_sync saves as T3 chunk");
+        e->set_param(b, "state", buf);
+        e->set_param(b, "cap_sync", "110"); /* stale host replay before audio */
+        e->get_param(b, "cap_sync", s1, sizeof s1);
+        e->get_param(b, "cap_len", s2, sizeof s2);
+        check(!strcmp(s1, "185") && !strcmp(s2, "5"),
+              "T3 chunk restores cap_sync and cap_len across stale replay");
+        e->set_param(b, "state", "T1 80 0 1");
+        e->get_param(b, "cap_sync", s1, sizeof s1);
+        check(!strcmp(s1, "110"), "old T1 chunk defaults cap_sync to 110 ms");
+        e->destroy(a);
+        e->destroy(b);
+    }
 
     e->destroy(inst);
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");

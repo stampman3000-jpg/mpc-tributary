@@ -121,6 +121,7 @@ typedef struct {
     cap_t *cap;
     int cap_arm_held;
     int cap_len_owned;
+    int cap_sync_owned;
     int legacy_bars_pending;
     atomic_int level; /* 0-100. 100 is the old full sum of the switches that are on. */
     atomic_int meter; /* loudest sample of that sum, 0-32767, for the screen bar */
@@ -1825,11 +1826,18 @@ static int state_field(const char **p, unsigned long *out, int base, unsigned lo
 /* Write the state line. A length of 0 tells the wrapper "no chunk", which is
  * also the answer when the caller's buffer cannot hold the whole line. */
 static int state_save(probe_t *P, char *buf, int buf_len) {
-    char line[48];
-    int n, bars;
+    char line[64];
+    int n, bars, sync_ms;
     if (!P || !buf || buf_len < 2) return 0;
     bars = P->cap ? cap_bars(P->cap) : 4;
-    if (bars != 4) {
+    sync_ms = P->cap ? cap_sync_ms(P->cap) : CAP_DEFAULT_SYNC_MS;
+    if (sync_ms != CAP_DEFAULT_SYNC_MS) {
+        n = snprintf(line, sizeof line, "T3 %d %u %x %d %d",
+                     atomic_load_explicit(&P->level, memory_order_relaxed),
+                     P->active ? 1u : 0u,
+                     (unsigned)atomic_load_explicit(&P->mix, memory_order_relaxed),
+                     bars, sync_ms);
+    } else if (bars != 4) {
         n = snprintf(line, sizeof line, "T2 %d %u %x %d",
                      atomic_load_explicit(&P->level, memory_order_relaxed),
                      P->active ? 1u : 0u,
@@ -1867,7 +1875,9 @@ static int state_load_legacy(probe_t *P, const char *val) {
     P->mix_owned = 1;
     P->switches_live = 0;
     P->cap_len_owned = 0;
+    P->cap_sync_owned = 0;
     P->legacy_bars_pending = 1;
+    if (P->cap) cap_set_sync_ms(P->cap, CAP_DEFAULT_SYNC_MS);
     pthread_mutex_lock(&P->lock);
     mix_label(m, P->rel, TXT);
     pthread_mutex_unlock(&P->lock);
@@ -1883,23 +1893,26 @@ static int state_load_legacy(probe_t *P, const char *val) {
  * copy re-points it like a switch press, and an inactive copy asks for
  * nothing. */
 static int state_load(probe_t *P, const char *val) {
-    unsigned long version, level, active, mix, bars = 4;
+    unsigned long version, level, active, mix, bars = 4, sync_ms = CAP_DEFAULT_SYNC_MS;
     const char *p = val;
     uint32_t m;
     if (!P || !val) return 0;
     if (*p != 'T') return state_load_legacy(P, val);
     p++;
     if (!state_num(&p, &version, 10, 99)) return 0; /* the version sits hard against the T */
-    if (version != 1 && version != 2) return 0; /* a line from a later version is refused whole */
+    if (version != 1 && version != 2 && version != 3) return 0; /* a line from a later version is refused whole */
     if (!state_field(&p, &level, 10, 100)) return 0;
     if (!state_field(&p, &active, 10, 1)) return 0;
     if (!state_field(&p, &mix, 16, 0xFFFFFFFFul)) return 0;
-    if (version == 2) {
+    if (version >= 2) {
         int valid = 0;
         if (!state_field(&p, &bars, 10, 128)) return 0;
         for (int i = 0; i < CAP_BAR_COUNT; i++)
             if ((unsigned long)cap_bars_for_index(i) == bars) { valid = 1; break; }
         if (!valid) return 0;
+    }
+    if (version == 3) {
+        if (!state_field(&p, &sync_ms, 10, CAP_MAX_SYNC_MS)) return 0;
     }
     if (*p != '\0') return 0;
     atomic_store_explicit(&P->level, (int)level, memory_order_relaxed);
@@ -1910,13 +1923,20 @@ static int state_load(probe_t *P, const char *val) {
      * main on top of them and a later SOURCE write must not replace them. */
     P->saw_source = 1;
     P->mix_owned = 1;
-    if (version == 2) {
+    if (version >= 2) {
         if (P->cap) cap_set_bars(P->cap, (int)bars);
         P->cap_len_owned = 1;
         P->legacy_bars_pending = 0;
     } else {
         P->cap_len_owned = 0;
         P->legacy_bars_pending = 1;
+    }
+    if (version == 3) {
+        if (P->cap) cap_set_sync_ms(P->cap, (int)sync_ms);
+        P->cap_sync_owned = 1;
+    } else {
+        if (P->cap) cap_set_sync_ms(P->cap, CAP_DEFAULT_SYNC_MS);
+        P->cap_sync_owned = 0;
     }
     pthread_mutex_lock(&P->lock);
     mix_label(m, P->rel, TXT);
@@ -1978,6 +1998,15 @@ static void set_param(void *inst, const char *key, const char *val) {
         if (P->cap) cap_set_override(P->cap, val);
     } else if (!strcmp(key, "cap_latency")) {
         if (P->cap) cap_set_latency(P->cap, (int)atof(val));
+    } else if (!strcmp(key, "cap_sync")) {
+        if (P->cap) {
+            if (!P->switches_live && P->cap_sync_owned) {
+                /* Keep the exact Sync ms restored from the T3 chunk. */
+            } else {
+                P->cap_sync_owned = 0;
+                cap_set_sync_ms(P->cap, (int)llround(atof(val)));
+            }
+        }
     } else if (!strcmp(key, "pair") || !strcmp(key, "source")) {
         int n, lim;
         /* The meter refresh tells the screen about SOURCE. The host writes that
@@ -2107,6 +2136,8 @@ static int get_param(void *inst, const char *key, char *buf, int buf_len) {
         return snprintf(buf, buf_len, "%d", cap_arm_on(P->cap));
     } else if (!strcmp(key, "cap_cancel")) {
         return snprintf(buf, buf_len, "0");
+    } else if (!strcmp(key, "cap_sync")) {
+        return snprintf(buf, buf_len, "%d", cap_sync_ms(P->cap));
     }
     if (!src) return 0;
     pthread_mutex_lock(&P->lock);

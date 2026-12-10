@@ -11,6 +11,7 @@ Q-links come in fours. First page:
 1. **Bars** — 1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, or 128. It starts on 4.
 2. **Arm** — turn it on. The line says **Armed**. Nothing is written yet. When the MPC is playing, the take starts on the next bar.
 3. **Folder** — where the wav goes. The line under the status is the full path. It starts on **card**.
+4. **Sync** — latency offset in ms (0–300 ms, default 110 ms). Shifts the take window later so beat 1 from the external machine lands on frame 0 of the wav.
 
 The take is whatever this copy of Tributary is already playing: the switches that are on, after the **Level** knob on the first page. There is no separate source knob.
 

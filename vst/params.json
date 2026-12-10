@@ -40,6 +40,7 @@
     {"key": "cap_dest_prev", "name": "Folder Prev", "momentary": true, "step_of": "cap_dest", "step_delta": -1},
     {"key": "cap_dest_next", "name": "Folder Next", "momentary": true, "step_of": "cap_dest", "step_delta": 1},
     {"key": "level", "name": "Level", "min": 0, "max": 100, "default": 100, "display": "int"},
-    {"key": "meter", "name": "Meter", "min": 0, "max": 1, "default": 0}
+    {"key": "meter", "name": "Meter", "min": 0, "max": 1, "default": 0},
+    {"key": "cap_sync", "name": "Sync", "unit": "ms", "min": 0, "max": 300, "default": 110, "display": "int"}
   ]
 }

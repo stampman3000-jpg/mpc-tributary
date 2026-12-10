@@ -31,6 +31,16 @@ static int16_t sine_at(int k) {
     return (int16_t)llround(x * 12000.0);
 }
 
+static int g_click_delay;
+static int16_t click16_at(int k) {
+    int p = k - g_click_delay;
+    if (p < 0) return 0;
+    /* 16th note at 120 BPM, 44.1 kHz = 5512.5 samples. Put a 4-sample click on every 16th. */
+    int step = (int)floor((double)p / 5512.5);
+    int pos = (int)llround((double)step * 5512.5);
+    return (p >= pos && p < pos + 4) ? 12000 : 10;
+}
+
 static double step_ppq(double ppq, double bpm, int frames) {
     return ppq + (double)frames * bpm / (60.0 * 44100.0);
 }
@@ -772,6 +782,64 @@ int main(void) {
               "armed while playing aligns beat 1 with frame 0 on the next bar line");
         free(lr);
         cap_destroy(c);
+    }
+
+    {
+        /* Sync latency compensation: source clicks on every 16th delayed by
+         * 110 ms, 0 ms, and 300 ms. Frame 0 must land on click 0 (within 1 block)
+         * and the 16th click (step 15) must be complete in the take. */
+        int sync_vals[3] = { 110, 0, 300 };
+        for (int si = 0; si < 3; si++) {
+            int ms = sync_vals[si];
+            cap_t *c = fresh(dir, 0, 0);
+            int16_t *lr = NULL;
+            int n = 0;
+            char what[128];
+            g_click_delay = cap_sync_frames(ms, CAP_SR);
+            check(cap_set_sync_ms(c, ms) == ms && cap_sync_ms(c) == ms,
+                  "cap_set_sync_ms stores requested ms");
+            cap_arm(c);
+            int st = run(c, 0.0, 120.0, 4, 4, -1, 0, 0, 0, 256, click16_at);
+            int want = (int)cap_length_frames(1, 4, 4, 120.0);
+            int last16 = (int)llround(15.0 * 5512.5);
+            snprintf(what, sizeof what,
+                     "Sync %d ms aligns beat-1 click to frame 0 and keeps the last 16th complete", ms);
+            check(st == CAP_SAVED && read_wav(cap_last_file(c), &lr, &n) == 0 && n == want
+                  && lr[0] == 12000 && lr[last16 * 2] == 12000 && lr[(n - 1) * 2] == 10, what);
+            free(lr);
+            cap_destroy(c);
+        }
+
+        /* Early MPC One loop-wrap traces with 110 ms Sync offset applied. */
+        double wrap_at[2] = { 2.595828, 27.122902 };
+        double first_after[2] = { 0.004172, 0.005215 };
+        for (int ti = 0; ti < 2; ti++) {
+            cap_t *c = fresh(dir, 3, 0); /* 4 bars */
+            int16_t *lr = NULL;
+            int n = 0;
+            int delay = cap_sync_frames(110, CAP_SR);
+            double ppq = 0.0;
+            int k = 0, just_wrapped = 0, st = CAP_IDLE;
+            cap_set_sync_ms(c, 110);
+            cap_arm(c);
+            for (int b = 0; b < 10000; b++) {
+                st = cap_code(c);
+                if (st == CAP_SAVED || st == CAP_ERROR || st == CAP_CANCELLED) break;
+                if (st == CAP_RECORDING && !cap_arm_on(c)) break;
+                feed(c, ppq, 120.0, 4, 4, -1, 1, 0, 0, 0, 256, k, tone);
+                k += 256;
+                if (just_wrapped) { ppq = first_after[ti]; just_wrapped = 0; }
+                else if (ppq >= wrap_at[ti]) { ppq = 0.0; just_wrapped = 1; }
+                else { ppq = step_ppq(ppq, 120.0, 256); if (ppq > wrap_at[ti]) ppq = wrap_at[ti]; }
+            }
+            st = cap_wait(c, 4000);
+            int want = (int)cap_length_frames(4, 4, 4, 120.0);
+            check(st == CAP_SAVED && read_wav(cap_last_file(c), &lr, &n) == 0 && n == want
+                  && lr[0] == tone(delay) && lr[(n - 1) * 2] == tone(delay + want - 1),
+                  "early MPC wrap trace saves with exact 110 ms Sync offset");
+            free(lr);
+            cap_destroy(c);
+        }
     }
 
     {

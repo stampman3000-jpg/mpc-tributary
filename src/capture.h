@@ -18,6 +18,8 @@
  * CAP_LATENCY_SAMPLES of the file, about 11 ms, enough for a 256-sample block. */
 #define CAP_HEAR_LAG 512
 #define CAP_LATENCY_SAMPLES ((CAP_HEAR_LAG * CAP_SR + 24000) / 48000)
+#define CAP_DEFAULT_SYNC_MS 110
+#define CAP_MAX_SYNC_MS 300
 
 enum {
     CAP_IDLE = 0,
@@ -66,6 +68,9 @@ void cap_destroy(cap_t *c);
 void cap_set_tag(cap_t *c, const char *device_name);
 void cap_set_override(cap_t *c, const char *folder);
 void cap_set_latency(cap_t *c, int samples);
+int cap_set_sync_ms(cap_t *c, int ms);
+int cap_sync_ms(const cap_t *c);
+int cap_sync_frames(int ms, int rate);
 void cap_set_drive(cap_t *c, const char *data_dir);
 
 int cap_set_len_index(cap_t *c, int index);
