@@ -427,6 +427,61 @@ int main(void) {
     }
 
     {
+        /* Real MPC jitter on a straddling wrap: at 126 BPM and 128 frames,
+         * one block is 0.006095 beats; +0.0003 beat jitter puts the wrapped
+         * block at 0.006385, past the old (128+2) sample tolerance. */
+        cap_t *c = fresh(dir, 0, 0);
+        cap_arm(c);
+        feed(c, 15.999990, 126.0, 4, 4, -1, 1, 0, 0, 0, 128, 0, tone);
+        feed(c, 0.006385, 126.0, 4, 4, -1, 1, 0, 0, 0, 128, 128, tone);
+        cap_status(c, status, sizeof status);
+        check(cap_code(c) == CAP_RECORDING,
+              "a jittered straddling wrap without loop points keeps recording");
+        cap_cancel(c);
+        cap_destroy(c);
+
+        c = fresh(dir, 0, 0);
+        cap_arm(c);
+        feed(c, 15.999990, 126.0, 4, 4, -1, 1, 1, 0.0, 16.0, 128, 0, tone);
+        feed(c, 0.006385, 126.0, 4, 4, -1, 1, 1, 0.0, 16.0, 128, 128, tone);
+        check(cap_code(c) == CAP_RECORDING,
+              "a jittered straddling wrap with loop points keeps recording");
+        cap_cancel(c);
+        cap_destroy(c);
+
+        /* A backward jump from a 16th note before the bar line must still abort. */
+        c = fresh(dir, 0, 0);
+        cap_arm(c);
+        feed(c, 0.0, 120.0, 4, 4, -1, 1, 0, 0, 0, 128, 0, tone);
+        feed(c, 0.75, 120.0, 4, 4, -1, 1, 0, 0, 0, 128, 128, tone);
+        feed(c, 1.50, 120.0, 4, 4, -1, 1, 0, 0, 0, 128, 256, tone);
+        feed(c, 2.25, 120.0, 4, 4, -1, 1, 0, 0, 0, 128, 384, tone);
+        feed(c, 3.00, 120.0, 4, 4, -1, 1, 0, 0, 0, 128, 512, tone);
+        feed(c, 3.75, 120.0, 4, 4, -1, 1, 0, 0, 0, 128, 640, tone);
+        feed(c, 0.0, 120.0, 4, 4, -1, 1, 0, 0, 0, 128, 768, tone);
+        cap_status(c, status, sizeof status);
+        check(!strcmp(status, "Error: transport moved"),
+              "a backward jump from a 16th before the bar still aborts");
+        cap_wait(c, 4000);
+        {
+            char dbg_path[1024];
+            char dbg_buf[4096];
+            size_t got = 0;
+            FILE *f;
+            snprintf(dbg_path, sizeof dbg_path, "%s/capture-debug.txt", dir);
+            f = fopen(dbg_path, "rb");
+            if (f) {
+                got = fread(dbg_buf, 1, sizeof dbg_buf - 1, f);
+                dbg_buf[got] = '\0';
+                fclose(f);
+            }
+            check(f != NULL && strstr(dbg_buf, "CAP_ERR_MOVE") && strstr(dbg_buf, "3.750000"),
+                  "transport moved writes capture-debug.txt with the recent blocks");
+        }
+        cap_destroy(c);
+    }
+
+    {
         cap_t *c = fresh(dir, 0, 0);
         cap_set_auto(c, 1);
         cap_arm(c);

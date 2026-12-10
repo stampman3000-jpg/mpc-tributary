@@ -19,8 +19,23 @@
 #include <stdatomic.h>
 
 #define CAP_PATH 1024
+#define CAP_DBG_N 16
 
 enum { ST_IDLE = 0, ST_ARMED, ST_DELAY, ST_REC, ST_SAVING };
+
+typedef struct {
+    double ppq;
+    double expect;
+    double hop;
+    double bpm;
+    double cycle_start;
+    double cycle_end;
+    int frames;
+    int playing;
+    int cycle;
+    int mode;
+    int valid;
+} cap_dbg_t;
 
 static const int k_bars[5] = { 1, 2, 4, 8, 16 };
 
@@ -62,6 +77,13 @@ struct cap {
     int job_bars;
     int rate;
     int job_rate;
+    cap_dbg_t dbg_ring[CAP_DBG_N];
+    int dbg_pos;
+    int dbg_count;
+    cap_dbg_t dbg_snap[CAP_DBG_N];
+    int dbg_snap_n;
+    char dbg_dir[CAP_PATH];
+    atomic_int dbg_job;
 };
 
 static long long length_at(int bars, int numer, int denom, double bpm, int rate) {
@@ -98,6 +120,8 @@ static void set_err(cap_t *c, int err) {
     c->rec_left = 0;
     c->delay_left = 0;
     c->last_valid = 0;
+    c->dbg_pos = 0;
+    c->dbg_count = 0;
     atomic_store_explicit(&c->err, err, memory_order_relaxed);
     atomic_store_explicit(&c->mode, ST_IDLE, memory_order_release);
     atomic_store_explicit(&c->status, CAP_ERROR, memory_order_release);
@@ -307,9 +331,58 @@ int cap_set_auto(cap_t *c, int on) {
     return on ? 1 : 0;
 }
 
+static const char *mode_name(int mode) {
+    switch (mode) {
+    case ST_IDLE: return "IDLE";
+    case ST_ARMED: return "ARM";
+    case ST_DELAY: return "DLY";
+    case ST_REC: return "REC";
+    case ST_SAVING: return "SAVE";
+    default: return "?";
+    }
+}
+
+static void write_debug_dump(cap_t *c) {
+    char dir[CAP_PATH];
+    char path[CAP_PATH];
+    snprintf(dir, sizeof dir, "%s", c->dbg_dir);
+    if (!dir[0]) return;
+    if (mkdir(dir, 0755) != 0 && errno != EEXIST) return;
+    join_path(path, sizeof path, dir, "capture-debug.txt");
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    time_t now = time(NULL);
+    struct tm tm;
+    char stamp[32];
+    localtime_r(&now, &tm);
+    strftime(stamp, sizeof stamp, "%Y-%m-%d %H:%M:%S", &tm);
+    fprintf(f, "# Tributary capture-debug (CAP_ERR_MOVE) %s\n", stamp);
+    fprintf(f, "# idx mode play        ppq     expect        hop     bpm frames cyc  cyc_start    cyc_end\n");
+    int n = c->dbg_snap_n;
+    if (n > CAP_DBG_N) n = CAP_DBG_N;
+    for (int i = 0; i < n; i++) {
+        const cap_dbg_t *e = &c->dbg_snap[i];
+        if (e->valid) {
+            fprintf(f, "%3d %-4s %4d %10.6f %10.6f %10.6f %7.2f %6d %3d %10.6f %10.6f\n",
+                    i, mode_name(e->mode), e->playing, e->ppq, e->expect, e->hop,
+                    e->bpm, e->frames, e->cycle, e->cycle_start, e->cycle_end);
+        } else {
+            fprintf(f, "%3d %-4s %4d %10.6f %10s %10s %7.2f %6d %3d %10.6f %10.6f\n",
+                    i, mode_name(e->mode), e->playing, e->ppq, "-", "-",
+                    e->bpm, e->frames, e->cycle, e->cycle_start, e->cycle_end);
+        }
+    }
+    fclose(f);
+}
+
 static void *writer_main(void *arg) {
     cap_t *c = arg;
     for (;;) {
+        if (atomic_load_explicit(&c->dbg_job, memory_order_acquire) == 1) {
+            write_debug_dump(c);
+            atomic_store_explicit(&c->dbg_job, 0, memory_order_release);
+            continue;
+        }
         if (atomic_load_explicit(&c->quit, memory_order_acquire)
             && atomic_load_explicit(&c->job, memory_order_acquire) != 1)
             break;
@@ -466,6 +539,8 @@ int cap_arm(cap_t *c) {
     c->rec_left = 0;
     c->delay_left = 0;
     c->last_valid = 0;
+    c->dbg_pos = 0;
+    c->dbg_count = 0;
     atomic_store_explicit(&c->filled, 0, memory_order_relaxed);
     atomic_store_explicit(&c->rearm, 0, memory_order_relaxed);
     atomic_store_explicit(&c->err, CAP_ERR_NONE, memory_order_relaxed);
@@ -482,6 +557,8 @@ void cap_cancel(cap_t *c) {
     c->rec_left = 0;
     c->delay_left = 0;
     c->last_valid = 0;
+    c->dbg_pos = 0;
+    c->dbg_count = 0;
     atomic_store_explicit(&c->rearm, 0, memory_order_relaxed);
     atomic_store_explicit(&c->mode, ST_IDLE, memory_order_release);
     atomic_store_explicit(&c->status, CAP_CANCELLED, memory_order_release);
@@ -548,13 +625,46 @@ static void note_block(cap_t *c, const cap_time_t *t) {
     c->last_valid = 1;
 }
 
+static void dbg_record(cap_t *c, const cap_time_t *t, int mode, int playing,
+                       int has_expect, double expect, double hop) {
+    cap_dbg_t *e = &c->dbg_ring[c->dbg_pos];
+    e->ppq = t->ppq;
+    e->expect = has_expect ? expect : 0.0;
+    e->hop = has_expect ? hop : 0.0;
+    e->bpm = t->bpm;
+    e->frames = t->frames;
+    e->playing = playing ? 1 : 0;
+    e->cycle = t->cycle;
+    e->cycle_start = t->cycle_start;
+    e->cycle_end = t->cycle_end;
+    e->mode = mode;
+    e->valid = has_expect ? 1 : 0;
+    c->dbg_pos = (c->dbg_pos + 1) % CAP_DBG_N;
+    if (c->dbg_count < CAP_DBG_N) c->dbg_count++;
+}
+
+static void dbg_trigger(cap_t *c) {
+    if (atomic_load_explicit(&c->dbg_job, memory_order_acquire) != 0) return;
+    int n = c->dbg_count;
+    if (n > CAP_DBG_N) n = CAP_DBG_N;
+    int start = (c->dbg_pos - n + CAP_DBG_N) % CAP_DBG_N;
+    for (int i = 0; i < n; i++)
+        c->dbg_snap[i] = c->dbg_ring[(start + i) % CAP_DBG_N];
+    c->dbg_snap_n = n;
+    memcpy(c->dbg_dir, c->job_dir, sizeof c->dbg_dir);
+    atomic_store_explicit(&c->dbg_job, 1, memory_order_release);
+}
+
 static int is_wrap(const cap_t *c, const cap_time_t *t, double hop) {
+    /* Allow one host block plus small MPC playhead jitter (~0.05 beat, well
+     * below a 16th note) so straddling wraps are kept while mid-bar jumps abort. */
+    const double jitter = 0.05;
     double sample_ppq = t->bpm / (60.0 * (double)CAP_SR);
     double last_end = c->last_ppq + (double)c->last_frames * c->last_bpm / (60.0 * (double)CAP_SR);
     if (!(hop < -sample_ppq)) return 0;
     if (t->cycle && t->cycle_end > t->cycle_start) {
-        double tol_e = sample_ppq * (double)(c->last_frames + 2);
-        double tol_s = sample_ppq * (double)(t->frames + 2);
+        double tol_e = sample_ppq * (double)c->last_frames + jitter;
+        double tol_s = sample_ppq * (double)t->frames + jitter;
         return fabs(t->ppq - t->cycle_start) <= tol_s
                && fabs(last_end - t->cycle_end) <= tol_e;
     }
@@ -563,8 +673,7 @@ static int is_wrap(const cap_t *c, const cap_time_t *t, double hop) {
     double bar = (double)numer * 4.0 / (double)denom;
     if (hop > -bar * 0.5) return 0;
     /* The next block can start up to one block past the bar it wrapped to. */
-    double tol = sample_ppq * (double)(c->last_frames > t->frames ? c->last_frames : t->frames);
-    tol += sample_ppq * 2.0;
+    double tol = sample_ppq * (double)(c->last_frames > t->frames ? c->last_frames : t->frames) + jitter;
     return on_bar_line(t->ppq, bar, tol) && on_bar_line(last_end, bar, tol);
 }
 
@@ -618,6 +727,8 @@ void cap_transport(cap_t *c, const cap_time_t *t) {
     if (mode == ST_IDLE) {
         if (atomic_exchange_explicit(&c->rearm, 0, memory_order_acq_rel)) {
             c->last_valid = 0;
+            c->dbg_pos = 0;
+            c->dbg_count = 0;
             atomic_store_explicit(&c->mode, ST_ARMED, memory_order_release);
             atomic_store_explicit(&c->status, CAP_ARMED, memory_order_release);
             mode = ST_ARMED;
@@ -629,6 +740,7 @@ void cap_transport(cap_t *c, const cap_time_t *t) {
 
     int playing = t->playing && t->bpm > 0.0 && t->ppq >= 0.0 && t->frames > 0;
     if (!playing) {
+        dbg_record(c, t, mode, 0, 0, 0.0, 0.0);
         if (mode == ST_DELAY || mode == ST_REC) set_err(c, CAP_ERR_STOP);
         else c->last_valid = 0;
         return;
@@ -638,6 +750,7 @@ void cap_transport(cap_t *c, const cap_time_t *t) {
         double expect = c->last_ppq + (double)c->last_frames * c->last_bpm
                         / (60.0 * (double)CAP_SR);
         double hop = t->ppq - expect;
+        dbg_record(c, t, mode, 1, 1, expect, hop);
         /* The MPC's playhead wanders by about a thousandth of a beat every
          * block, and a tempo nudge can tug it back by a few hundredths.
          * A step inside one beat is still this playhead. A bigger step is
@@ -646,11 +759,14 @@ void cap_transport(cap_t *c, const cap_time_t *t) {
             if (!is_wrap(c, t, hop)) {
                 if (mode == ST_ARMED) c->last_valid = 0;
                 else {
+                    dbg_trigger(c);
                     set_err(c, CAP_ERR_MOVE);
                     return;
                 }
             }
         }
+    } else {
+        dbg_record(c, t, mode, 1, 0, 0.0, 0.0);
     }
 
     if (mode == ST_DELAY || mode == ST_REC) {
@@ -806,7 +922,8 @@ int cap_wait(cap_t *c, int ms) {
         int st = atomic_load_explicit(&c->status, memory_order_acquire);
         int mode = atomic_load_explicit(&c->mode, memory_order_acquire);
         if (st == CAP_SAVED || st == CAP_ERROR || st == CAP_CANCELLED) {
-            if (mode != ST_SAVING) return st;
+            if (mode != ST_SAVING && atomic_load_explicit(&c->dbg_job, memory_order_acquire) == 0)
+                return st;
         }
         struct timespec ts = { 0, step * 1000 * 1000 };
         nanosleep(&ts, NULL);
