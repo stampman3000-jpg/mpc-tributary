@@ -67,7 +67,7 @@ Tributary **1.3.0** was tested with a Digitone II on a Gen1 **MPC One running MP
 
 ## Build
 
-Tributary 1.4.0 enlarges labels and keys on the TRIBUTARY and CAPTURE screens. The Sounds tile has a matching icon on the Main screen's Track Edit button.
+Tributary 1.4.0 adds a matching Track Edit icon on the Main screen's Track Edit button alongside the Sounds tile.
 
 Build with `tools/build_port.sh` and the VST2 wrapper from the Open MPC checkout. The plugin description is `vst/vst.json` and the engine lives in `src/probe.c` and `src/devices.h`. [Open MPC source](https://github.com/open-mpc/mpc-vst-plugins)
 

@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
-"""Finish Tributary's faceplates, browser artwork and UI version."""
+"""Add Tributary's Sounds browser and Track Edit artwork to the generated MPC skin."""
 
 import sys
 from pathlib import Path
-from xml.etree import ElementTree as ET
 
 from PIL import Image, ImageDraw, ImageFont
-
-sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from gen_ui_assets import generate_bg_capture, generate_bg_tributary
 
 
 def make_sounds_tile():
@@ -41,18 +36,7 @@ def make_trackedit_icon():
 
 
 if __name__ == "__main__":
-    folder = Path(sys.argv[1])
-    skin = folder / "Plugin Skins"
-    generate_bg_tributary().save(skin / "sh_bg_0.png", optimize=True)
-    generate_bg_capture().save(skin / "sh_bg_1.png", optimize=True)
-    browser_images = skin / "browser_images"
+    browser_images = Path(sys.argv[1]) / "Plugin Skins" / "browser_images"
     browser_images.mkdir(parents=True, exist_ok=True)
     make_sounds_tile().save(browser_images / "soundsmode.png", optimize=True)
     make_trackedit_icon().save(browser_images / "trackedit.png", optimize=True)
-
-    version_path = folder / "version.xml"
-    version = ET.parse(version_path)
-    if version.getroot().find("uiversion") is None:
-        ET.SubElement(version.getroot(), "uiversion").text = "0.1.0.0"
-        ET.indent(version, space="\t")
-        version.write(version_path, encoding="utf-8", xml_declaration=True)

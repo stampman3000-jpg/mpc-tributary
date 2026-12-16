@@ -36,7 +36,7 @@ OLED_BG     = (8, 11, 11, 255)
 
 WHITE       = (232, 236, 234, 255)
 OFF_WHITE   = (184, 188, 196, 255)
-MUTED       = (166, 172, 185, 255)
+MUTED       = (116, 120, 132, 255)
 DIM         = (74, 78, 88, 255)
 DARK_INK    = (14, 15, 18, 255)
 
@@ -58,8 +58,6 @@ RED_HI      = (236, 116, 124, 255)
 
 
 def load_font(px, bold=True):
-    sdk_font = "TitilliumWeb-Bold.ttf" if bold else "TitilliumWeb-Regular.ttf"
-    docker_font = os.path.join("/mv/tools/html_art/fonts", sdk_font)
     candidates = (
         [
             "/System/Library/Fonts/HelveticaNeue.ttc",
@@ -73,7 +71,7 @@ def load_font(px, bold=True):
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ]
     )
-    for path in (docker_font, *candidates):
+    for path in candidates:
         if os.path.exists(path):
             try:
                 idx = 1 if (path.endswith(".ttc") and bold) else 0
@@ -83,7 +81,7 @@ def load_font(px, bold=True):
                     return ImageFont.truetype(path, int(px))
                 except Exception:
                     pass
-    return ImageFont.load_default(size=int(px))
+    return ImageFont.load_default()
 
 
 def draw_text(img, text, x, y, size_px, fill=WHITE, align="center", bold=True, track=0.05):
@@ -196,34 +194,34 @@ def draw_oled_window(img, x, y, w, h, label=None):
                           radius=3 * SS, fill=(160, 210, 185, 7))
     img.alpha_composite(glare)
     if label:
-        draw_text(img, label, x + 14, y + 18, 22, fill=GREEN_HI, align="left", bold=True, track=0.12)
+        draw_text(img, label, x + 14, y + 14, 9.5, fill=(116, 152, 136, 210), align="left", bold=True, track=0.12)
 
 
 def draw_pill_badge(img, x, y, w, h, text, fill_col, ink_col=WHITE):
     dr = ImageDraw.Draw(img)
     dr.rounded_rectangle([x * SS, y * SS, (x + w) * SS, (y + h) * SS], radius=4 * SS, fill=fill_col)
-    draw_text(img, text, x + w / 2.0, y + h / 2.0 + 0.5, 22, fill=ink_col, align="center", bold=True, track=0.025)
+    draw_text(img, text, x + w / 2.0, y + h / 2.0 + 0.5, 10, fill=ink_col, align="center", bold=True, track=0.09)
 
 
 def draw_brand_header(img, badge_text, badge_col, subtitle):
     draw_text(img, "TRIBUTARY", 28, 36, 26, fill=WHITE, align="left", bold=True, track=0.09)
-    draw_pill_badge(img, 211, 19, 133, 32, badge_text, badge_col, WHITE)
+    draw_pill_badge(img, 214, 24, 114, 22, badge_text, badge_col, WHITE)
     dr = ImageDraw.Draw(img)
-    dr.rectangle([28 * SS, 56 * SS, 339 * SS, 58 * SS], fill=PURPLE_BAR)
-    dr.rectangle([232 * SS, 56 * SS, 339 * SS, 58 * SS], fill=GREEN_BAR)
-    draw_text(img, subtitle, 28, 76, 22, fill=MUTED, align="left", bold=True, track=0.08)
+    dr.rectangle([28 * SS, 56 * SS, 328 * SS, 58 * SS], fill=PURPLE_BAR)
+    dr.rectangle([232 * SS, 56 * SS, 328 * SS, 58 * SS], fill=GREEN_BAR)
+    draw_text(img, subtitle, 28, 76, 10.5, fill=MUTED, align="left", bold=True, track=0.08)
 
 
 def generate_bg_tributary():
     img = make_chassis()
-    draw_brand_header(img, "OVERBRIDGE", PURPLE_BAR, "USB AUDIO BRIDGE")
+    draw_brand_header(img, "OVERBRIDGE", PURPLE_BAR, "USB AUDIO BRIDGE  •  MPC IS THE CLOCK")
 
     # Center OLED routing monitor
     draw_oled_window(img, 356, 14, 650, 76, label="ACTIVE MIX ROUTING")
 
     # Right USB LINK status pod
     draw_oled_window(img, 1022, 14, 234, 76)
-    draw_text(img, "USB LINK", 1040, 36, 22, fill=OFF_WHITE, align="left", bold=True, track=0.11)
+    draw_text(img, "USB LINK", 1040, 36, 11.5, fill=OFF_WHITE, align="left", bold=True, track=0.11)
     dr = ImageDraw.Draw(img)
     for dx, col, lbl in [(1042, RED, "OFF"), (1080, AMBER, "SYNC"), (1126, GREEN, "LIVE")]:
         dr.ellipse([(dx - 3) * SS, (56 - 3) * SS, (dx + 3) * SS, (56 + 3) * SS], fill=col)
@@ -231,12 +229,12 @@ def generate_bg_tributary():
 
     # Left module: STREAM & OUTPUT (deep plum-purple header)
     draw_module_panel(img, 24, 122, 280, 486, "STREAM & OUTPUT", PURPLE_BAR)
-    draw_text(img, "SESSION & BUS", 164, 174, 22, fill=MUTED, align="center", bold=True, track=0.12)
+    draw_text(img, "SESSION & BUS", 164, 174, 10, fill=MUTED, align="center", bold=True, track=0.12)
     dr = ImageDraw.Draw(img)
     dr.line([42 * SS, 304 * SS, 286 * SS, 304 * SS], fill=PANEL_SUB, width=2)
 
-    draw_text(img, "TRACK LEVEL", 112, 328, 22, fill=MUTED, align="center", bold=True, track=0.10)
-    draw_text(img, "PEAK", 232, 328, 22, fill=MUTED, align="center", bold=True, track=0.10)
+    draw_text(img, "TRACK LEVEL", 112, 328, 10, fill=MUTED, align="center", bold=True, track=0.10)
+    draw_text(img, "PEAK", 232, 328, 10, fill=MUTED, align="center", bold=True, track=0.10)
 
     # Calibrated 0 / 50 / 100 markings around Level knob (cx=112, local_cy=434, r=44)
     kcx, kcy = 112, 434
@@ -244,48 +242,48 @@ def generate_bg_tributary():
         rad = math.radians(deg - 90)
         tx = kcx + math.cos(rad) * rad_r
         ty = kcy + math.sin(rad) * rad_r
-        draw_text(img, lbl, tx, ty, 22, fill=MUTED, align="center", bold=True, track=0.02)
+        draw_text(img, lbl, tx, ty, 9.5, fill=MUTED, align="center", bold=True, track=0.02)
 
-    # Recessed bezel around vertical meter (cx=232, local_cy=454, w=48, h=180)
-    mx0, my0, mx1, my1 = (232 - 27) * SS, (454 - 93) * SS, (232 + 27) * SS, (454 + 93) * SS
+    # Recessed bezel around vertical meter (cx=232, local_cy=454, w=38, h=180)
+    mx0, my0, mx1, my1 = (232 - 22) * SS, (454 - 93) * SS, (232 + 22) * SS, (454 + 93) * SS
     dr.rounded_rectangle([mx0, my0, mx1, my1], radius=5 * SS, fill=(8, 10, 11, 255), outline=(46, 50, 58, 255), width=2)
     for frac, db in [(0.05, "0"), (0.28, "-6"), (0.55, "-12"), (0.86, "-24")]:
         ly = 454 - 90 + frac * 180
-        dr.line([(232 + 27) * SS, int(ly * SS), (232 + 30) * SS, int(ly * SS)], fill=DIM, width=2)
-        draw_text(img, db, 264, ly, 22, fill=MUTED, align="left", bold=True, track=0.02)
+        dr.line([(232 + 25) * SS, int(ly * SS), (232 + 29) * SS, int(ly * SS)], fill=DIM, width=2)
+        draw_text(img, db, 266, ly, 8.5, fill=MUTED, align="left", bold=True, track=0.02)
 
     # Right module: CHANNEL MATRIX (deep emerald-green header)
     draw_module_panel(img, 320, 122, 936, 486, "CHANNEL MATRIX", GREEN_BAR, right_tag="SUM SELECTED OUTPUTS")
 
     # Row dividers and bank labels
     for ry, tag, tag_col in [
-        (174, "TRACKS 1-8", PURPLE_SOFT),
-        (312, "TRACKS 9-16", PURPLE_SOFT),
+        (174, "TRACKS 1 – 8", PURPLE_SOFT),
+        (312, "TRACKS 9 – 16", PURPLE_SOFT),
         (450, "FX RETURNS & EXTERNAL INPUT", GREEN_SOFT),
     ]:
-        draw_text(img, tag, 344, ry, 22, fill=tag_col, align="left", bold=True, track=0.12)
-        rule_x0 = 530 if "1-8" in tag else 550 if "9-16" in tag else 765
+        draw_text(img, tag, 344, ry, 10, fill=tag_col, align="left", bold=True, track=0.12)
+        rule_x0 = 452 if "1 – 8" in tag else 460 if "9 – 16" in tag else 562
         dr.line([rule_x0 * SS, ry * SS, 1232 * SS, ry * SS], fill=PANEL_SUB, width=2)
 
     # Subtle spec badge in the open right half of Row 3
     bx0, by0, bx1, by1 = 804 * SS, 482 * SS, 1230 * SS, 578 * SS
     dr.rounded_rectangle([bx0, by0, bx1, by1], radius=6 * SS, fill=(13, 14, 18, 255), outline=(38, 42, 50, 255), width=2)
     dr.rectangle([bx0 + 2, by0 + 10 * SS, bx0 + 5 * SS, by1 - 10 * SS], fill=PURPLE_BAR)
-    draw_text(img, "OVERBRIDGE 2", 822, 504, 22, fill=OFF_WHITE, align="left", bold=True, track=0.10)
-    draw_text(img, "48 KHZ USB  /  44.1 KHZ MPC", 822, 528, 22, fill=MUTED, align="left", bold=False, track=0.05)
-    draw_text(img, "MPC CLOCK  /  11 MS BUFFER", 822, 552, 22, fill=GREEN_SOFT, align="left", bold=True, track=0.06)
+    draw_text(img, "OVERBRIDGE 2  •  INTERRUPT AUDIO", 822, 504, 10.5, fill=OFF_WHITE, align="left", bold=True, track=0.10)
+    draw_text(img, "48 KHZ USB IN  /  44.1 KHZ MPC TRACK  •  11 MS BUFFER", 822, 528, 9.5, fill=MUTED, align="left", bold=False, track=0.05)
+    draw_text(img, "CLOCK MASTER: MPC  •  MIDI INTERFACE UNTOUCHED", 822, 552, 9.5, fill=GREEN_SOFT, align="left", bold=True, track=0.06)
 
     out = img.resize((W, H), Image.Resampling.LANCZOS).convert("RGB")
-    return out
+    out.save(os.path.join(ART_DIR, "bg_tributary.png"), optimize=True)
 
 
 def generate_bg_capture():
     img = make_chassis()
-    draw_brand_header(img, "CAPTURE", GREEN_BAR, "48 KHZ WAV RECORDER")
+    draw_brand_header(img, "CAPTURE", GREEN_BAR, "BAR-LOCKED 48 KHZ 24-BIT WAV RECORDER")
 
     draw_oled_window(img, 740, 14, 516, 76)
-    draw_text(img, "DIRECT 48 KHZ CAPTURE PATH", 758, 36, 22, fill=GREEN_SOFT, align="left", bold=True, track=0.10)
-    draw_text(img, "ACTIVE OUTPUTS AT NATIVE RATE", 758, 64, 22, fill=MUTED, align="left", bold=True, track=0.05)
+    draw_text(img, "DIRECT 48 KHZ CAPTURE PATH", 758, 36, 10.5, fill=GREEN_SOFT, align="left", bold=True, track=0.10)
+    draw_text(img, "RECORDS MACHINE FRAMES FOR ACTIVE SWITCHES  •  NOT RESAMPLED", 758, 60, 9.5, fill=MUTED, align="left", bold=True, track=0.05)
 
     draw_module_panel(img, 24, 122, 1232, 174, "RECORDER TELEMETRY", GREEN_BAR, right_tag="LIVE CLOCK LOCK")
     draw_oled_window(img, 46, 170, 404, 104, label="STATUS")
@@ -294,13 +292,10 @@ def generate_bg_capture():
     draw_module_panel(img, 24, 312, 670, 296, "TAKE SETTINGS", GREEN_BAR, right_tag="BAR LENGTH & TARGET")
     draw_module_panel(img, 710, 312, 546, 296, "RECORD CONTROL", PURPLE_BAR, right_tag="ARM ON NEXT BAR")
     dr = ImageDraw.Draw(img)
-    for y, caption in ((422, "BARS"), (530, "FOLDER")):
-        draw_text(img, caption, 69, y - 42, 22, fill=GREEN_HI, align="left", track=0.06)
-        draw_oled_window(img, 127, y - 28, 464, 56)
-    dr.line([839 * SS, 502 * SS, 1234 * SS, 502 * SS], fill=PANEL_SUB, width=2)
+    dr.line([732 * SS, 502 * SS, 1234 * SS, 502 * SS], fill=PANEL_SUB, width=2)
 
     out = img.resize((W, H), Image.Resampling.LANCZOS).convert("RGB")
-    return out
+    out.save(os.path.join(ART_DIR, "bg_capture.png"), optimize=True)
 
 
 def generate_lamps():
@@ -433,7 +428,7 @@ def generate_toggle_pair(name, w, h, led_on, led_hi, led_dim=(44, 46, 56)):
         im.resize((w, h), Image.Resampling.LANCZOS).save(os.path.join(ART_DIR, f"{name}_{state}.png"), optimize=True)
 
 
-def generate_cancel_button(w=210, h=48):
+def generate_cancel_button(w=210, h=44):
     """Restrained dark hardware button for Capture CANCEL."""
     for state, pressed in [("off", False), ("on", True)]:
         im = Image.new("RGBA", (w * SS, h * SS), (0, 0, 0, 0))
@@ -447,7 +442,7 @@ def generate_cancel_button(w=210, h=48):
         im.resize((w, h), Image.Resampling.LANCZOS).save(os.path.join(ART_DIR, f"btn_cancel_{state}.png"), optimize=True)
 
 
-def generate_meter_strip(w=48, h=180, frames=32, segs=16):
+def generate_meter_strip(w=38, h=180, frames=32, segs=16):
     """32-frame segmented meter: calm emerald green -> muted violet -> crimson clip."""
     strip = Image.new("RGB", (w, h * frames), (8, 10, 11))
     pad_x = 4
@@ -487,18 +482,18 @@ def generate_meter_strip(w=48, h=180, frames=32, segs=16):
 
 def main():
     os.makedirs(ART_DIR, exist_ok=True)
-    generate_bg_tributary().save(os.path.join(ART_DIR, "bg_tributary.png"), optimize=True)
-    generate_bg_capture().save(os.path.join(ART_DIR, "bg_capture.png"), optimize=True)
+    generate_bg_tributary()
+    generate_bg_capture()
     generate_lamps()
     generate_knob()
-    generate_toggle_pair("tog_active", 96, 48, GREEN, GREEN_HI, (28, 62, 44))
-    generate_toggle_pair("tog_main",   96, 48, PURPLE_SOFT, PURPLE_HI, (56, 44, 74))
-    generate_toggle_pair("tog_trk",    84, 48, PURPLE, PURPLE_HI, (52, 38, 72))
-    generate_toggle_pair("tog_fx",     84, 48, GREEN, GREEN_HI, (26, 58, 42))
+    generate_toggle_pair("tog_active", 96, 44, GREEN, GREEN_HI, (28, 62, 44))
+    generate_toggle_pair("tog_main",   96, 44, PURPLE_SOFT, PURPLE_HI, (56, 44, 74))
+    generate_toggle_pair("tog_trk",    84, 42, PURPLE, PURPLE_HI, (52, 38, 72))
+    generate_toggle_pair("tog_fx",     84, 42, GREEN, GREEN_HI, (26, 58, 42))
     generate_toggle_pair("tog_arm",   112, 48, RED, RED_HI, (68, 28, 34))
     generate_toggle_pair("tog_rearm", 112, 48, GREEN, GREEN_HI, (26, 58, 42))
-    generate_cancel_button(210, 48)
-    generate_meter_strip(48, 180, frames=32, segs=16)
+    generate_cancel_button(210, 44)
+    generate_meter_strip(38, 180, frames=32, segs=16)
     print("generated Tributary UI assets in", ART_DIR)
 
 
