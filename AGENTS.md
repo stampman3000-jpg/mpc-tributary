@@ -36,7 +36,7 @@ It must print `ALL PASSED` twice. A real USB claim still needs an MPC. The probe
 
 ## Release
 
-Before packaging, check `vst/sounds_tile.py` produced a current 270 × 110 PNG at `Plugin Skins/browser_images/soundsmode.png` in the staged skin. Generate and commit a matching tile change if it is missing or stale. Check the tile in both zips. A tile fix alone needs neither a release nor a catalogue PR.
+For Tributary 1.4.0, `vst/sounds_tile.py` refreshes both faceplates and builds the 270 × 110 Sounds tile and 64 × 64 Track Edit icon under `Plugin Skins/browser_images/`. Generate and commit a matching tile change if it is missing or stale. Check the tile in both zips. A tile fix alone needs neither a release nor a catalogue PR.
 
 Build both architectures, then pack and check both catalogue zips.
 

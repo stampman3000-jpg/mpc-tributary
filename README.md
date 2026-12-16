@@ -53,7 +53,9 @@ The second tab records the selected outputs for 1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 
 
 Install Tributary with the OpenMPC Plugin Manager or get the **1.3.0** release from GitHub. [Tributary catalogue page](https://open-mpc.github.io/p/tributary.html) · [Plugin Manager setup](https://open-mpc.github.io/install.html) · [Tributary 1.3.0](https://github.com/stampman3000-jpg/mpc-tributary/releases/tag/v1.3.0)
 
-1. Unzip `Tributary-1.3.0-mpc-armv7.zip` for **Gen1** or `Tributary-1.3.0-mpc-aarch64.zip` for **Gen2**.
+For the local 1.4.0 build:
+
+1. Unzip `Tributary-1.4.0-mpc-armv7.zip` for **Gen1** or `Tributary-1.4.0-mpc-aarch64.zip` for **Gen2**.
 2. On MPC OS 3.10.1 or later, turn on **Enable Enhancements** and **External Plugin Support** in **Preferences → Enhancements**. Copy `portable/Stampman3000 - VST - Tributary` into `VST2 Plugins` at the root of your drive. For the older MPC OS 3.x installer, see `INSTALL.md` in the archive.
 3. Plug the Digitone in with Overbridge enabled. Load Tributary on a Plugin track and turn **ACTIVE** on. **MAIN** is already on. Use the MPC as the clock.
 
@@ -64,6 +66,8 @@ If a session cannot open, a log is written to `/media/EOS_DIGITAL/tributary.log`
 Tributary **1.3.0** was tested with a Digitone II on a Gen1 **MPC One running MPC OS 3.10.1**. The log also covers older releases on MPC OS 3.10.1.12 and 3.9.1.2. A Gen2 zip is available and its hardware test is pending. [Hardware test log](tested.json)
 
 ## Build
+
+Tributary 1.4.0 enlarges labels and keys on the TRIBUTARY and CAPTURE screens. The Sounds tile has a matching icon on the Main screen's Track Edit button.
 
 Build with `tools/build_port.sh` and the VST2 wrapper from the Open MPC checkout. The plugin description is `vst/vst.json` and the engine lives in `src/probe.c` and `src/devices.h`. [Open MPC source](https://github.com/open-mpc/mpc-vst-plugins)
 
