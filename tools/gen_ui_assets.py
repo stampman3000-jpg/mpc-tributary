@@ -177,9 +177,9 @@ def draw_module_panel(img, x, y, w, h, title, accent, right_tag=None, header_ink
     dr.line([x0 + 2, y0 + hh, x1 - 2, y0 + hh], fill=(8, 9, 12, 220), width=2)
     dr.rounded_rectangle([x0, y0, x1, y1], radius=rad, outline=PANEL_RULE, width=2)
 
-    draw_text(img, title, x + 14, y + 15, 22, fill=header_ink, align="left", bold=True, track=0.10)
+    draw_text(img, title, x + 14, y + 15, 13, fill=header_ink, align="left", bold=True, track=0.10)
     if right_tag:
-        draw_text(img, right_tag, x + w - 48, y + 15, 22, fill=(230, 236, 234, 195), align="right", bold=True, track=0.08)
+        draw_text(img, right_tag, x + w - 48, y + 15, 10, fill=(230, 236, 234, 195), align="right", bold=True, track=0.08)
 
 
 def draw_oled_window(img, x, y, w, h, label=None):
@@ -225,9 +225,9 @@ def generate_bg_tributary():
     draw_oled_window(img, 1022, 14, 234, 76)
     draw_text(img, "USB LINK", 1040, 36, 22, fill=OFF_WHITE, align="left", bold=True, track=0.11)
     dr = ImageDraw.Draw(img)
-    for dx, col, lbl in [(1039, RED, "OFF"), (1105, AMBER, "SYNC"), (1178, GREEN, "LIVE")]:
-        dr.ellipse([(dx - 3) * SS, 91 * SS, (dx + 3) * SS, 97 * SS], fill=col)
-        draw_text(img, lbl, dx + 7, 94, 22, fill=MUTED, align="left", bold=True, track=0.02)
+    for dx, col, lbl in [(1042, RED, "OFF"), (1080, AMBER, "SYNC"), (1126, GREEN, "LIVE")]:
+        dr.ellipse([(dx - 3) * SS, (56 - 3) * SS, (dx + 3) * SS, (56 + 3) * SS], fill=col)
+        draw_text(img, lbl, dx + 7, 56, 8.5, fill=MUTED, align="left", bold=True, track=0.05)
 
     # Left module: STREAM & OUTPUT (deep plum-purple header)
     draw_module_panel(img, 24, 122, 280, 486, "STREAM & OUTPUT", PURPLE_BAR)
