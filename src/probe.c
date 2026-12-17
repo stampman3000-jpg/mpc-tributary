@@ -43,6 +43,11 @@
 #include "devices.h"
 #include "capture.h"
 
+#if defined(__ARM_NEON) && !defined(HEAR_SCALAR)
+#include <arm_neon.h>
+#define HEAR_NEON 1
+#endif
+
 /* The transfer structs are the ones in <linux/usbdevice_fs.h>. Their buffer
  * pointers are native pointers, so a 64-bit build is not a 32-bit layout with
  * the sizes written out by hand. */
@@ -113,7 +118,9 @@ static int repair_seq_link(void);
 #define HEAR_LAG_MAX 4096
 #define HEAR_NUDGE 40
 #define HEAR_XFADE 48
+#ifndef HEAR_TAPS
 #define HEAR_TAPS 32
+#endif
 #define HEAR_PHASES 256
 #define HEAR_CENTER (HEAR_TAPS / 2 - 1)
 _Static_assert(HEAR_LAG > HEAR_NUDGE, "the spare has to be deeper than the walk band");
@@ -123,24 +130,41 @@ _Static_assert(HEAR_CAP / 2 > HEAR_LAG_MAX, "a stall is longer than the longest 
 _Static_assert(CAP_HEAR_LAG == HEAR_LAG, "the spare constant is shared");
 _Static_assert(HEAR_XFADE >= 16, "the crossfade is long enough to hide a splice");
 
+#define HEAR_PAGE_FRAMES 256
+#define HEAR_HISTORY 32
+#define HEAR_PAGES 56
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2,
+               "audio publication requires native atomics");
+_Static_assert(HEAR_TAPS >= 16 && HEAR_TAPS <= 32 && HEAR_TAPS % 4 == 0,
+               "the filter handles 16 to 32 taps in groups of four");
+
+typedef struct {
+    uint32_t epoch, rpos, rfrac, xpos, xfrac;
+    int host_block, host_rate, lag_target, primed, xfade, dry;
+} hear_clock_t;
+
+typedef struct {
+    atomic_uint refs;
+    hear_clock_t clock;
+    unsigned frames;
+    unsigned mask;
+    int recentered;
+    int32_t samples[HEAR_PAGE_FRAMES][HEAR_PAIRS][2];
+    int32_t old[HEAR_XFADE][HEAR_PAIRS][2];
+    signed char fade[HEAR_PAGE_FRAMES]; /* -1: dry; 0: wet; >0: old head weight */
+    unsigned char old_wet[HEAR_XFADE];
+} hear_page_t;
+
 typedef struct {
     pthread_mutex_t lock;
     int runs;
     atomic_uint mix; /* one bit per switch; set bits are summed onto this track */
     int active;
     uint32_t used; /* bits this copy has asked the reader to decode */
-    uint32_t rpos, rfrac;
-    int16_t hold[2]; /* last sample sent out; a dry moment repeats it */
-    int host_block; /* process() size from song_pos; 0 until the host says */
-    int host_rate; /* engine contract is 44100; a change re-centres with the block */
-    int lag_target; /* Digitone frames of spare for this block */
-    int recentre; /* block or rate changed; the next render fades onto the new spare */
-    int xfade; /* samples left blending the old read into the new one */
-    uint32_t xpos, xfrac;
-    int16_t xhold[2];
-    int dry; /* samples repeated because the spare was empty */
-    int primed;
-    int saw; /* this copy has played from the shared read */
+    unsigned hear_epoch, hear_seq, hear_offset;
+    int hear_seed;
+    int host_block, host_rate;
+    int16_t hold[2], xhold[2];
     int saw_source; /* an old project set SOURCE; switch defaults must not add Main on top */
     int mix_owned; /* the switches or a saved project own the row; SOURCE must not replace it */
     int switches_live; /* host audio has started, so a switch move is the player, not a default */
@@ -154,8 +178,16 @@ typedef struct {
     int meter_shown;
 } probe_t;
 
-/* One reader for the whole process. Instances only pick a pair. */
-static int16_t g_ring[HEAR_CAP][HEAR_PAIRS * 2];
+/* Source ring in USB frames. A packed stereo word is always read together.
+ * Mirror the first taps so the filter still reads a contiguous span at wrap. */
+static atomic_uint g_ring[HEAR_PAIRS][HEAR_CAP + HEAR_TAPS - 1];
+static atomic_uint g_hear_epoch = 1;
+
+/* Output ring in host frames. The low byte of each ticket names a page in
+ * the pool, and the high bits identify its turn through the ring. */
+static hear_page_t g_pages[HEAR_PAGES];
+static atomic_ullong g_history[HEAR_HISTORY];
+static atomic_uint g_head, g_page_hint;
 static atomic_uint g_w;
 /* Last decoded frame, and the block counter it belonged to. A hole in the
  * counter is filled with that frame so the next block is not spliced on. */
@@ -175,7 +207,7 @@ static probe_t *g_owner;
 static int g_instances;
 static atomic_int g_use[TB_MAX];
 static atomic_int g_lamp; /* 0 red, 1 amber, 2 green */
-static const tb_dev *g_dev; /* null until a session names the device; null means Digitone II */
+static _Atomic(const tb_dev *) g_dev; /* null until a session names the device; null means Digitone II */
 static atomic_uint g_rev; /* bumps when the connected machine changes, so switch names redraw */
 
 typedef struct { char *buf; size_t len; } plog_t;
@@ -917,9 +949,18 @@ static int save_log(const char *buf, size_t len, int *which) {
     return 0;
 }
 
+static void source_store(unsigned pos, unsigned pair, int16_t left, int16_t right) {
+    uint32_t word = (uint16_t)left | ((uint32_t)(uint16_t)right << 16);
+    pos &= HEAR_MASK;
+    atomic_store_explicit(&g_ring[pair][pos], word, memory_order_relaxed);
+    if (pos < HEAR_TAPS - 1)
+        atomic_store_explicit(&g_ring[pair][HEAR_CAP + pos], word, memory_order_relaxed);
+}
+
 static void ring_write(const int16_t *frame) {
     uint32_t w = atomic_load_explicit(&g_w, memory_order_relaxed);
-    memcpy(g_ring[w & HEAR_MASK], frame, sizeof g_hold_frame);
+    for (unsigned p = 0; p < HEAR_PAIRS; p++)
+        source_store(w, p, frame[p * 2], frame[p * 2 + 1]);
     atomic_store_explicit(&g_w, w + 1, memory_order_release);
 }
 
@@ -1280,10 +1321,10 @@ static void hear_on(probe_t *P) {
     P->active = 1;
     use_apply(P);
     if (atomic_load(&g_alive) && !atomic_load(&g_exited)) {
-        P->primed = 0;
-        P->xfade = 0;
-        P->recentre = 0;
-        P->saw = 1;
+        P->hear_epoch = atomic_load_explicit(&g_hear_epoch, memory_order_relaxed);
+        P->hear_seq = atomic_load_explicit(&g_head, memory_order_acquire);
+        P->hear_offset = 0;
+        P->hear_seed = 1;
         if (!g_owner) g_owner = P;
         pthread_mutex_lock(&P->lock);
         snprintf(P->v, TXT, "HEARING");
@@ -1295,15 +1336,12 @@ static void hear_on(probe_t *P) {
     if (atomic_load(&g_alive)) hear_join_locked();
     g_owner = P;
     atomic_store(&g_w, 0);
+    atomic_fetch_add(&g_hear_epoch, 1);
     g_ctr_set = 0;
     atomic_store(&g_stop, 0);
     atomic_store(&g_exited, 0);
     atomic_store_explicit(&g_lamp, 1, memory_order_relaxed);
-    P->primed = 0;
-    P->xfade = 0;
-    P->recentre = 0;
-    P->rpos = 0;
-    P->rfrac = 0;
+    P->hear_epoch = 0;
     pthread_mutex_lock(&P->lock);
     snprintf(P->v, TXT, "OPENING");
     mix_label(atomic_load_explicit(&P->mix, memory_order_relaxed), P->rel, TXT);
@@ -1757,7 +1795,6 @@ static void *create(const char *data_dir) {
     pthread_mutex_unlock(&g_mu);
     atomic_store_explicit(&P->mix, 1u, memory_order_relaxed); /* main, until a switch changes it */
     atomic_store_explicit(&P->level, 100, memory_order_relaxed);
-    P->lag_target = HEAR_LAG;
     P->host_rate = 44100;
     snprintf(P->v, TXT, "off");
     snprintf(P->dev, TXT, "-");
@@ -2171,6 +2208,9 @@ static int get_param(void *inst, const char *key, char *buf, int buf_len) {
     }
     if (!src) return 0;
     pthread_mutex_lock(&P->lock);
+    if (src == P->v && !strcmp(src, "HEARING") &&
+        (!atomic_load_explicit(&g_alive, memory_order_acquire) ||
+          atomic_load_explicit(&g_exited, memory_order_acquire))) src = "STOPPED";
     int n = snprintf(buf, buf_len, "%s", src);
     pthread_mutex_unlock(&P->lock);
     return n;
@@ -2197,13 +2237,6 @@ static void note_meter(probe_t *P, const int16_t *lr, int frames) {
         P->meter_shown = shown;
         atomic_fetch_add_explicit(&g_rev, 1, memory_order_relaxed);
     }
-}
-
-static void cap_push(probe_t *P, const int16_t *out_lr, int frames,
-                     int walked, uint32_t rp, uint32_t rf, uint32_t step) {
-    (void)walked; (void)rp; (void)rf; (void)step;
-    if (!P) return;
-    note_meter(P, out_lr, frames);
 }
 
 static double filt_i0(double x) {
@@ -2256,23 +2289,6 @@ static void filt_build(void) {
     }
 }
 
-/* One Digitone frame, the switches that are on, no interpolation. */
-static void mix_source(uint32_t rp, uint32_t mask, int lim, int gain, int16_t *dst) {
-    int sum[2] = { 0, 0 };
-    int i0 = (int)(rp & HEAR_MASK);
-    for (int p = 0; p < lim; p++) {
-        if ((mask & (1u << p)) == 0) continue;
-        sum[0] += g_ring[i0][p * 2];
-        sum[1] += g_ring[i0][p * 2 + 1];
-    }
-    for (int ch = 0; ch < 2; ch++) {
-        int v = sum[ch] * gain / 100;
-        if (v > 32767) v = 32767;
-        if (v < -32768) v = -32768;
-        dst[ch] = (int16_t)v;
-    }
-}
-
 /* Spare for the MPC buffer the host is actually calling process() with.
  * 128 and below: 256 Digitone frames, the tight wait that stayed clean.
  * Above that: twice the block, and at least HEAR_LAG. A 192-sample buffer
@@ -2309,100 +2325,318 @@ static uint32_t step_for_rate(int rate) {
     return (48000u * 65536u) / (uint32_t)rate;
 }
 
-/* song_pos brings the process() block size. The wrapper answers
- * effSetBlockSize, effSetSampleRate and resume on its own; the next process
- * block is the size after a buffer change, and the engine rate stays 44100
- * unless a caller passes another one here. */
 static void note_host(probe_t *P, int block, int rate) {
-    int lag, moved = 0;
     if (!P || block < 1) return;
-    if (rate < 8000 || rate > 192000) rate = 44100;
-    if (P->host_rate == 0) P->host_rate = 44100;
-    if (rate != P->host_rate) {
-        P->host_rate = rate;
-        moved = 1;
-    }
-    if (block != P->host_block) {
-        P->host_block = block;
-        moved = 1;
-    }
-    lag = lag_for_block(block);
-    if (lag != P->lag_target) {
-        P->lag_target = lag;
-        moved = 1;
-    }
-    if (moved && P->primed) P->recentre = 1;
+    P->host_block = block;
+    P->host_rate = rate >= 8000 && rate <= 192000 ? rate : 44100;
 }
 
-/* One output pair at a read head. 0 means the head has caught the writer:
- * the caller repeats the last sample and does not move this head. */
-static int hear_pair(uint32_t w, uint32_t rp, uint32_t rf, uint32_t mask, int lim,
-                     int gain, int16_t *dst) {
-    int sum[2];
-    if ((uint32_t)(w - rp) < 2) return 0;
-    sum[0] = 0;
-    sum[1] = 0;
-    if ((uint32_t)(w - rp) >= (uint32_t)(HEAR_CENTER + 3)) {
+/* The absolute sum of the generated Q15 coefficients is below 65536
+ * (60048 for 32 taps), so any partial sum fits in signed 32 bits. */
+static void hear_fir(const atomic_uint *src, const int16_t *h, int32_t dst[2]) {
+    int32_t left, right;
+#ifdef HEAR_NEON
+    int32x4_t l = vdupq_n_s32(0), r = l;
+    for (unsigned t = 0; t < HEAR_TAPS; t += 4) {
+        uint32x4_t packed = {
+            atomic_load_explicit(src + t, memory_order_relaxed),
+            atomic_load_explicit(src + t + 1, memory_order_relaxed),
+            atomic_load_explicit(src + t + 2, memory_order_relaxed),
+            atomic_load_explicit(src + t + 3, memory_order_relaxed),
+        };
+        int16x8_t stereo = vreinterpretq_s16_u32(packed);
+        int16x4x2_t lr = vuzp_s16(vget_low_s16(stereo), vget_high_s16(stereo));
+        int16x4_t coeff = vld1_s16(h + t);
+        l = vmlal_s16(l, lr.val[0], coeff);
+        r = vmlal_s16(r, lr.val[1], coeff);
+    }
+#ifdef __aarch64__
+    left = vaddvq_s32(l);
+    right = vaddvq_s32(r);
+#else
+    int32x2_t lo = vadd_s32(vget_low_s32(l), vget_high_s32(l));
+    int32x2_t ro = vadd_s32(vget_low_s32(r), vget_high_s32(r));
+    left = vget_lane_s32(lo, 0) + vget_lane_s32(lo, 1);
+    right = vget_lane_s32(ro, 0) + vget_lane_s32(ro, 1);
+#endif
+#else
+    left = right = 0;
+    for (unsigned t = 0; t < HEAR_TAPS; t++) {
+        uint32_t lr = atomic_load_explicit(src + t, memory_order_relaxed);
+        left += (int16_t)lr * h[t];
+        right += (int16_t)(lr >> 16) * h[t];
+    }
+#endif
+    dst[0] = left >= 0 ? (left + 16384) >> 15 : -((-left + 16384) >> 15);
+    dst[1] = right >= 0 ? (right + 16384) >> 15 : -((-right + 16384) >> 15);
+}
+
+static int hear_pairs(uint32_t w, uint32_t rp, uint32_t rf, unsigned mask,
+                      int32_t dst[HEAR_PAIRS][2]) {
+    if (w - rp < 2) return 0;
+    if (w - rp >= HEAR_CENTER + 3) {
+        unsigned base = (rp - HEAR_CENTER) & HEAR_MASK;
         const int16_t *h = g_filt[rf >> 8];
-        uint32_t base = rp - (uint32_t)HEAR_CENTER;
-        for (int p = 0; p < lim; p++) {
-            if ((mask & (1u << p)) == 0) continue;
-            for (int ch = 0; ch < 2; ch++) {
-                int64_t acc = 0;
-                for (int t = 0; t < HEAR_TAPS; t++)
-                    acc += (int64_t)g_ring[(base + (uint32_t)t) & HEAR_MASK][p * 2 + ch] * h[t];
-                sum[ch] += acc >= 0 ? (int)((acc + 16384) >> 15)
-                                    : -(int)(((-acc) + 16384) >> 15);
-            }
+        while (mask) {
+            unsigned p = (unsigned)__builtin_ctz(mask);
+            mask &= mask - 1;
+            hear_fir(&g_ring[p][base], h, dst[p]);
         }
     } else {
-        int i0 = (int)(rp & HEAR_MASK);
-        int i1 = (int)((rp + 1) & HEAR_MASK);
+        unsigned base = rp & HEAR_MASK;
         int frac = (int)(rf >> 8);
-        for (int p = 0; p < lim; p++) {
-            if ((mask & (1u << p)) == 0) continue;
-            for (int ch = 0; ch < 2; ch++) {
-                int a = g_ring[i0][p * 2 + ch];
-                int b = g_ring[i1][p * 2 + ch];
-                sum[ch] += a + ((b - a) * frac) / 256;
-            }
+        while (mask) {
+            unsigned p = (unsigned)__builtin_ctz(mask);
+            mask &= mask - 1;
+            uint32_t a = atomic_load_explicit(&g_ring[p][base], memory_order_relaxed);
+            uint32_t b = atomic_load_explicit(&g_ring[p][base + 1], memory_order_relaxed);
+            int l = (int16_t)a, r = (int16_t)(a >> 16);
+            dst[p][0] = l + ((int16_t)b - l) * frac / 256;
+            dst[p][1] = r + ((int16_t)(b >> 16) - r) * frac / 256;
         }
-    }
-    for (int ch = 0; ch < 2; ch++) {
-        int v = sum[ch] * gain / 100;
-        if (v > 32767) v = 32767;
-        if (v < -32768) v = -32768;
-        dst[ch] = (int16_t)v;
     }
     return 1;
 }
 
-static void maybe_recenter(probe_t *P, uint32_t w) {
-    uint32_t target, behind, snap, off;
-    int changed, move;
-    if (!P->primed) return;
-    target = (uint32_t)P->lag_target;
-    changed = P->recentre;
-    P->recentre = 0;
-    if (w < target) return;
-    behind = w - P->rpos;
-    snap = (uint32_t)snap_distance(P->host_block);
-    off = behind > target ? behind - target : target - behind;
-    move = 0;
-    if (changed && off > (uint32_t)HEAR_NUDGE) move = 1;
-    if (behind > (uint32_t)(HEAR_CAP / 2)) move = 1;
-    else if (behind > target + snap) move = 1;
-    else if (!changed && behind + snap < target && behind > (uint32_t)(HEAR_CENTER + 8))
-        move = 1;
-    if (!move) return;
-    if (P->xfade > 0 && !changed && behind <= (uint32_t)(HEAR_CAP / 2)) return;
-    P->xpos = P->rpos;
-    P->xfrac = P->rfrac;
-    P->xhold[0] = P->hold[0];
-    P->xhold[1] = P->hold[1];
-    P->rpos = w - target;
-    P->rfrac = 0;
-    P->xfade = HEAR_XFADE;
+static int maybe_recenter(hear_clock_t *clock, uint32_t w, int changed) {
+    uint32_t target = (uint32_t)clock->lag_target;
+    if (w < target) return 0;
+    uint32_t behind = w - clock->rpos;
+    uint32_t snap = (uint32_t)snap_distance(clock->host_block);
+    uint32_t off = behind > target ? behind - target : target - behind;
+    int move = changed && off > HEAR_NUDGE;
+    if (behind > HEAR_CAP / 2 || behind > target + snap) move = 1;
+    else if (!changed && behind + snap < target && behind > HEAR_CENTER + 8) move = 1;
+    if (!move || (clock->xfade && !changed && behind <= HEAR_CAP / 2)) return 0;
+    clock->xpos = clock->rpos;
+    clock->xfrac = clock->rfrac;
+    clock->rpos = w - target;
+    clock->rfrac = 0;
+    clock->xfade = HEAR_XFADE;
+    return 1;
+}
+
+static void advance_read(uint32_t *pos, uint32_t *frac, uint32_t step) {
+    uint32_t acc = *frac + step;
+    *pos += acc >> 16;
+    *frac = acc & 0xffff;
+}
+
+static void hear_produce(hear_page_t *page, hear_clock_t clock, unsigned epoch,
+                         int block, int rate, unsigned frames) {
+    if (clock.epoch != epoch) clock = (hear_clock_t){ .epoch = epoch };
+    int changed = block != clock.host_block || rate != clock.host_rate;
+    clock.host_block = block;
+    clock.host_rate = rate;
+    clock.lag_target = block ? lag_for_block(block) : HEAR_LAG;
+
+    unsigned mask = 0;
+    for (int p = 0, lim = src_lim(); p < lim; p++) {
+        if (atomic_load_explicit(&g_use[p], memory_order_relaxed) > 0) mask |= 1u << p;
+    }
+    page->frames = frames;
+    page->mask = mask;
+    page->recentered = 0;
+
+    uint32_t w = atomic_load_explicit(&g_w, memory_order_acquire);
+    uint32_t target = (uint32_t)clock.lag_target;
+    if (!clock.primed) {
+        if (w < target) {
+            page->mask = 0;
+            memset(page->fade, -1, frames);
+            page->clock = clock;
+            return;
+        }
+        clock.primed = 1;
+        clock.rpos = w - target;
+        changed = 0;
+    }
+    page->recentered = maybe_recenter(&clock, w, changed);
+    uint32_t behind = w - clock.rpos;
+    uint32_t step = step_for_rate(rate);
+    if (clock.xfade == 0) {
+        if (behind > target + HEAR_NUDGE) step += 32u;
+        else if (behind + HEAR_NUDGE < target) step -= 32u;
+    }
+    for (unsigned i = 0; i < frames; i++) {
+        if (w - clock.rpos < HEAR_CENTER + 3)
+            w = atomic_load_explicit(&g_w, memory_order_acquire);
+        if (!hear_pairs(w, clock.rpos, clock.rfrac, mask, page->samples[i])) {
+            clock.dry++;
+            page->fade[i] = -1;
+            continue;
+        }
+        page->fade[i] = (signed char)clock.xfade;
+        if (clock.xfade) {
+            int old = HEAR_XFADE - clock.xfade;
+            page->old_wet[old] = hear_pairs(w, clock.xpos, clock.xfrac, mask, page->old[old]);
+            if (page->old_wet[old]) advance_read(&clock.xpos, &clock.xfrac, step);
+            clock.xfade--;
+        }
+        advance_read(&clock.rpos, &clock.rfrac, step);
+    }
+    page->clock = clock;
+}
+
+static void page_drop(hear_page_t *page) {
+    if (page) atomic_fetch_sub_explicit(&page->refs, 1, memory_order_release);
+}
+
+static hear_page_t *page_at(unsigned long long ticket) {
+    return &g_pages[(ticket & 255u) - 1u];
+}
+
+static unsigned page_seq(unsigned long long ticket) {
+    return (unsigned)(ticket >> 8);
+}
+
+static hear_page_t *page_pin(unsigned seq) {
+    atomic_ullong *slot = &g_history[seq % HEAR_HISTORY];
+    unsigned long long ticket = atomic_load_explicit(slot, memory_order_acquire);
+    if (!ticket || page_seq(ticket) != seq) return NULL;
+    hear_page_t *page = page_at(ticket);
+    atomic_fetch_add_explicit(&page->refs, 1, memory_order_acquire);
+    if (atomic_load_explicit(slot, memory_order_acquire) == ticket) return page;
+    page_drop(page);
+    return NULL;
+}
+
+static hear_page_t *page_alloc(void) {
+    unsigned begin = atomic_fetch_add_explicit(&g_page_hint, 1, memory_order_relaxed);
+    for (unsigned i = 0; i < HEAR_PAGES; i++) {
+        hear_page_t *page = &g_pages[(begin + i) % HEAR_PAGES];
+        unsigned free_refs = 0;
+        if (atomic_compare_exchange_strong_explicit(&page->refs, &free_refs, 1,
+                memory_order_acquire, memory_order_relaxed)) return page;
+    }
+    return NULL;
+}
+
+static int page_publish(hear_page_t *page, unsigned seq, unsigned epoch) {
+    atomic_ullong *slot = &g_history[seq % HEAR_HISTORY];
+    unsigned long long previous = atomic_load_explicit(slot, memory_order_acquire);
+    if ((previous && page_seq(previous) != seq - HEAR_HISTORY) ||
+        seq != atomic_load_explicit(&g_head, memory_order_acquire) ||
+        epoch != atomic_load_explicit(&g_hear_epoch, memory_order_acquire)) return 0;
+
+    unsigned long long ticket = ((unsigned long long)seq << 8) |
+                                (unsigned long long)(page - g_pages + 1);
+    atomic_fetch_add_explicit(&page->refs, 1, memory_order_relaxed); /* ring reference */
+    if (!atomic_compare_exchange_strong_explicit(slot, &previous, ticket,
+            memory_order_acq_rel, memory_order_acquire)) {
+        page_drop(page);
+        return 0;
+    }
+    if (previous) page_drop(page_at(previous));
+    return 1;
+}
+
+/* When callbacks race, each can compute from the same published clock.
+ * Only the first result published owns this span and advances that clock.
+ * A losing callback mixes the winner's samples, even if USB ran meanwhile. */
+static hear_page_t *hear_render_page(unsigned seq, unsigned epoch, int block, int rate,
+                                     unsigned frames) {
+    hear_page_t *page = page_pin(seq);
+    if (!page && seq == atomic_load_explicit(&g_head, memory_order_acquire)) {
+        hear_page_t *prev = page_pin(seq - 1);
+        hear_clock_t clock = prev ? prev->clock : (hear_clock_t){0};
+        page_drop(prev);
+        page = page_alloc();
+        if (page) {
+            hear_produce(page, clock, epoch, block, rate, frames);
+#ifdef HEAR_TEST_BEFORE_PUBLISH
+            HEAR_TEST_BEFORE_PUBLISH();
+#endif
+            if (!page_publish(page, seq, epoch)) {
+                page_drop(page);
+                page = NULL;
+            }
+        }
+    }
+    if (!page) page = page_pin(seq);
+    if (page) {
+        unsigned expected = seq;
+        atomic_compare_exchange_strong_explicit(&g_head, &expected, seq + 1,
+                                                memory_order_acq_rel, memory_order_relaxed);
+    }
+    return page;
+}
+
+static int16_t clip_sample(int v) {
+    if (v > 32767) return 32767;
+    if (v < -32768) return -32768;
+    return (int16_t)v;
+}
+
+static void mix_pairs(const int32_t pairs[HEAR_PAIRS][2], unsigned mask, int gain,
+                      int16_t out[2]) {
+    int l = 0, r = 0;
+    while (mask) {
+        unsigned p = (unsigned)__builtin_ctz(mask);
+        mask &= mask - 1;
+        l += pairs[p][0];
+        r += pairs[p][1];
+    }
+    out[0] = clip_sample(l * gain / 100);
+    out[1] = clip_sample(r * gain / 100);
+}
+
+static void hear_mix(probe_t *P, const hear_page_t *page, unsigned offset, unsigned frames,
+                     unsigned mask, int gain, int16_t *out) {
+    if (!offset && page->recentered) {
+        P->xhold[0] = P->hold[0];
+        P->xhold[1] = P->hold[1];
+    }
+    mask &= page->mask;
+    for (unsigned i = offset; i < offset + frames; i++) {
+        int weight = page->fade[i];
+        if (weight >= 0) {
+            mix_pairs(page->samples[i], mask, gain, P->hold);
+            if (weight) {
+                int old = HEAR_XFADE - weight;
+                if (page->old_wet[old]) mix_pairs(page->old[old], mask, gain, P->xhold);
+                for (int ch = 0; ch < 2; ch++)
+                    P->hold[ch] = (int16_t)((P->xhold[ch] * weight +
+                        P->hold[ch] * (HEAR_XFADE - weight)) / HEAR_XFADE);
+            }
+        }
+        out[(i - offset) * 2] = P->hold[0];
+        out[(i - offset) * 2 + 1] = P->hold[1];
+    }
+}
+
+static void hear_seed(probe_t *P, unsigned epoch, unsigned seq, unsigned mask, int gain) {
+    /* A late copy starting in a fade or dry stretch needs the last heard
+     * sample. Start at a plain wet frame and mix the short tail of history. */
+    unsigned start_seq = seq, start_offset = 0;
+    for (unsigned n = 1; n < HEAR_HISTORY; n++) {
+        hear_page_t *page = page_pin(seq - n);
+        if (!page || page->clock.epoch != epoch) {
+            page_drop(page);
+            break;
+        }
+        start_seq = seq - n;
+        start_offset = 0;
+        for (unsigned i = page->frames; i > 0; i--) {
+            if (page->fade[i - 1] == 0) {
+                start_offset = i - 1;
+                break;
+            }
+        }
+        int plain = page->fade[start_offset] == 0;
+        page_drop(page);
+        if (plain) break;
+    }
+    int16_t scratch[HEAR_PAGE_FRAMES * 2];
+    for (; start_seq != seq; start_seq++, start_offset = 0) {
+        hear_page_t *page = page_pin(start_seq);
+        if (!page || page->clock.epoch != epoch) {
+            page_drop(page);
+            break;
+        }
+        hear_mix(P, page, start_offset, page->frames - start_offset, mask, gain, scratch);
+        page_drop(page);
+    }
 }
 
 static void render(void *inst, int16_t *out_lr, int frames) {
@@ -2411,127 +2645,49 @@ static void render(void *inst, int16_t *out_lr, int frames) {
     memset(out_lr, 0, sizeof(int16_t) * 2 * (size_t)frames);
     if (!P) return;
     P->switches_live = 1;
-    if (!atomic_load_explicit(&g_alive, memory_order_acquire) ||
-        atomic_load_explicit(&g_exited, memory_order_acquire)) {
-        if (P->saw) {
-            P->saw = 0;
-            P->primed = 0;
-            P->xfade = 0;
-            P->recentre = 0;
-            pthread_mutex_lock(&P->lock);
-            if (!strcmp(P->v, "HEARING")) snprintf(P->v, TXT, "STOPPED");
-            pthread_mutex_unlock(&P->lock);
+    if (P->active && atomic_load_explicit(&g_alive, memory_order_acquire) &&
+        !atomic_load_explicit(&g_exited, memory_order_acquire)) {
+        unsigned epoch = atomic_load_explicit(&g_hear_epoch, memory_order_acquire);
+        unsigned head = atomic_load_explicit(&g_head, memory_order_acquire);
+        if (P->hear_epoch != epoch || head - P->hear_seq >= HEAR_HISTORY) {
+            P->hear_epoch = epoch;
+            P->hear_seq = head;
+            P->hear_offset = 0;
+            P->hear_seed = 1;
         }
-        cap_push(P, out_lr, frames, 0, 0, 0, 0);
-        return;
-    }
-    if (!P->active) {
-        cap_push(P, out_lr, frames, 0, 0, 0, 0);
-        return;
-    }
-    if (!P->saw) {
-        P->saw = 1;
-        pthread_mutex_lock(&P->lock);
-        if (!strcmp(P->v, "off") || !strcmp(P->v, "press HEAR")) snprintf(P->v, TXT, "HEARING");
-        pthread_mutex_unlock(&P->lock);
-    }
-    uint32_t w = atomic_load_explicit(&g_w, memory_order_acquire);
-    int lim = src_lim();
-    uint32_t mask = atomic_load_explicit(&P->mix, memory_order_relaxed);
-    if (lim < 32) mask &= (1u << lim) - 1u;
-    if (!P->primed) {
-        if (w < (uint32_t)P->lag_target) {
-            cap_push(P, out_lr, frames, 0, 0, 0, 0);
-            return;
-        }
-        P->primed = 1;
-        P->rpos = w - (uint32_t)P->lag_target;
-        P->rfrac = 0;
-        P->hold[0] = 0;
-        P->hold[1] = 0;
-        P->xfade = 0;
-        P->recentre = 0;
-    }
-    maybe_recenter(P, w);
-    {
-        uint32_t behind = (uint32_t)(w - P->rpos);
-        uint32_t target = (uint32_t)P->lag_target;
-        uint32_t step = step_for_rate(P->host_rate);
-        uint32_t cap_rp = P->rpos, cap_rf = P->rfrac;
-        int cap_skip = 0, cap_keep = 0;
+        unsigned mask = atomic_load_explicit(&P->mix, memory_order_relaxed);
         int gain = atomic_load_explicit(&P->level, memory_order_relaxed);
-        if (P->cap) cap_take_span(P->cap, frames, &cap_skip, &cap_keep);
-        /* The fade already moved the head. The one-cent walk is only the
-         * small drift around the target, and both heads of a fade share it
-         * so the blend does not shear. */
-        if (P->xfade == 0) {
-            if (behind > target + (uint32_t)HEAR_NUDGE)
-                step += 32u;
-            else if (behind + (uint32_t)HEAR_NUDGE < target)
-                step -= 32u;
+        if (P->hear_seed) {
+            memset(P->hold, 0, sizeof P->hold);
+            memset(P->xhold, 0, sizeof P->xhold);
+            hear_seed(P, epoch, P->hear_seq, mask, gain);
+            P->hear_seed = 0;
         }
-        for (int i = 0; i < frames; i++) {
-            uint32_t rp_before = P->rpos;
-            int16_t neu[2];
-            /* A 256-sample block walks further than the snapshot taken at the
-             * start. Look again before the spare looks empty, or the end of
-             * every block repeats a sample. */
-            if ((uint32_t)(w - P->rpos) < (uint32_t)(HEAR_CENTER + 3))
-                w = atomic_load_explicit(&g_w, memory_order_acquire);
-            if (!hear_pair(w, P->rpos, P->rfrac, mask, lim, gain, neu)) {
-                P->dry++;
-                out_lr[i * 2] = P->hold[0];
-                out_lr[i * 2 + 1] = P->hold[1];
-                continue;
-            }
-            if (P->xfade > 0) {
-                int16_t old[2];
-                int up = P->xfade;
-                int dn = HEAR_XFADE - up;
-                if (!hear_pair(w, P->xpos, P->xfrac, mask, lim, gain, old)) {
-                    old[0] = P->xhold[0];
-                    old[1] = P->xhold[1];
-                } else {
-                    uint32_t xacc = P->xfrac + step;
-                    P->xpos += xacc >> 16;
-                    P->xfrac = xacc & 0xffff;
-                    P->xhold[0] = old[0];
-                    P->xhold[1] = old[1];
+        for (unsigned done = 0; done < (unsigned)frames;) {
+            unsigned want = (unsigned)frames - done;
+            hear_page_t *page = hear_render_page(P->hear_seq, epoch, P->host_block, P->host_rate,
+                                         want < HEAR_PAGE_FRAMES ? want : HEAR_PAGE_FRAMES);
+            if (!page || page->clock.epoch != epoch) {
+                page_drop(page);
+                for (; done < (unsigned)frames; done++) {
+                    out_lr[done * 2] = P->hold[0];
+                    out_lr[done * 2 + 1] = P->hold[1];
                 }
-                for (int ch = 0; ch < 2; ch++) {
-                    int v = ((int)old[ch] * up + (int)neu[ch] * dn) / HEAR_XFADE;
-                    if (v > 32767) v = 32767;
-                    if (v < -32768) v = -32768;
-                    out_lr[i * 2 + ch] = (int16_t)v;
-                    P->hold[ch] = (int16_t)v;
-                }
-                P->xfade--;
-            } else {
-                out_lr[i * 2] = neu[0];
-                out_lr[i * 2 + 1] = neu[1];
-                P->hold[0] = neu[0];
-                P->hold[1] = neu[1];
+                break;
             }
-            uint32_t acc = P->rfrac + step;
-            P->rpos += acc >> 16;
-            P->rfrac = acc & 0xffff;
-            /* The file keeps the Digitone frames themselves. The 44.1 walk
-             * above is only what this track plays. */
-            if (cap_keep > 0 && i >= cap_skip && i < cap_skip + cap_keep) {
-                uint32_t nsrc = P->rpos - rp_before;
-                if (nsrc > 4) nsrc = 4;
-                if (nsrc > 0) {
-                    int16_t tmp[8];
-                    for (uint32_t k = 0; k < nsrc; k++)
-                        mix_source(rp_before + k, mask, lim, gain, tmp + (int)k * 2);
-                    cap_write(P->cap, tmp, (int)nsrc);
-                }
+            unsigned available = page->frames - P->hear_offset;
+            unsigned take = want < available ? want : available;
+            hear_mix(P, page, P->hear_offset, take, mask, gain, out_lr + done * 2);
+            P->hear_offset += take;
+            if (P->hear_offset == page->frames) {
+                P->hear_seq++;
+                P->hear_offset = 0;
             }
+            page_drop(page);
+            done += take;
         }
-        (void)cap_rp; (void)cap_rf;
-        if (P->cap) cap_note_source(P->cap, out_lr, frames, behind);
-        cap_push(P, out_lr, frames, 1, cap_rp, cap_rf, step);
     }
+    note_meter(P, out_lr, frames);
 }
 
 void tributary_host_time(void *inst, double ppq, double bpm, int playing, int frames,

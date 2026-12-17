@@ -2,7 +2,7 @@
   "name": "Tributary",
   "vendor": "Stampman3000",
   "uid": "Trib",
-  "version": 1400,
+  "version": 1401,
   "defines": { "HAS_DISPLAY_REV": 1, "DISPLAY_REV_THREAD": 1, "HAS_SONG_POS": 1, "OPTION_ANSWER_INDEX": 1, "MODULE_SUBDIR": "\".\"" },
   "targets": ["armv7", "aarch64"],
   "so": "tributary.so",
@@ -19,6 +19,7 @@
     "cflags": [
       "-pthread"
     ],
+    "cflags_arm": ["-mfpu=neon"],
     "libs": [
       "-pthread",
       "-lm"

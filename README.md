@@ -9,7 +9,7 @@ Bring Elektron Overbridge outputs straight into an MPC track over USB.
 
 ![Tributary output switches on the MPC](screenshots/tributary.png)
 
-Tributary is a small Overwitch rework for MPC standalone. Several copies can sit on several tracks. They share one USB read. Each copy sums the outputs whose switches are on. A mono output is sent to both sides. Levels stay on the Elektron machine.
+Tributary is a small Overwitch rework for MPC standalone. Several copies can sit on several tracks. They share one USB read and resample each enabled output together. Each copy sums the outputs whose switches are on. A mono output is sent to both sides. Levels stay on the Elektron machine.
 
 ## Caveats
 
@@ -47,9 +47,9 @@ The switch names follow the connected device. Maps for Digitakt, Digitakt II, Di
 
 ## Install
 
-Install Tributary with the OpenMPC Plugin Manager, or unzip the 1.4.0 archive. [Tributary catalogue page](https://open-mpc.github.io/p/tributary.html) · [Plugin Manager setup](https://open-mpc.github.io/install.html)
+Install Tributary with the OpenMPC Plugin Manager, or unzip the release archive. [Tributary catalogue page](https://open-mpc.github.io/p/tributary.html) · [Plugin Manager setup](https://open-mpc.github.io/install.html)
 
-1. Unzip `Tributary-1.4.0-mpc-armv7.zip` for **Gen1** or `Tributary-1.4.0-mpc-aarch64.zip` for **Gen2**.
+1. Unzip `Tributary-1.4.1-mpc-armv7.zip` for **Gen1** or `Tributary-1.4.1-mpc-aarch64.zip` for **Gen2**.
 2. On MPC OS 3.10.1 or later, turn on **Enable Enhancements** and **External Plugin Support** in **Preferences → Enhancements**. Copy `portable/Stampman3000 - VST - Tributary` into `VST2 Plugins` at the root of your drive. For the older MPC OS 3.x installer, see `INSTALL.md` in the archive.
 3. Plug the Digitone in with Overbridge enabled. Load Tributary on a Plugin track and turn **ACTIVE** on. **MAIN** is already on. Use the MPC as the clock.
 
@@ -67,7 +67,7 @@ Build with `tools/build_port.sh` and the VST2 wrapper from the Open MPC checkout
 
 The wrapper builds with these flags.
 
-- compile: `-pthread`
+- compile: `-pthread`, with `-mfpu=neon` on armv7
 - link: `-pthread -lm`
 
 `-lm` is required because the wrapper uses `libm`. USB transfer structs come from `<linux/usbdevice_fs.h>`. Nothing in this repo writes out a 32-bit `usbdevfs` size or pointer.
