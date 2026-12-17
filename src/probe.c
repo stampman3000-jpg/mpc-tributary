@@ -82,27 +82,46 @@ static int repair_seq_link(void);
 #define HEAR_MASK (HEAR_CAP - 1)
 /* Digitone is 48 kHz. The MPC asks for 44.1 kHz. This step walks the Digitone
  * stream at that ratio: one MPC sample takes a bit more than one Digitone sample.
- * Playback sits HEAR_LAG frames behind the newest sample, about 11 ms.
- * That covers one 256-sample MPC block, the size this Digitone II is set to.
+ * Playback sits a spare of Digitone frames behind the newest sample.
+ * HEAR_LAG (512, about 11 ms) is the spare for an MPC buffer of 192 or 256
+ * samples, which is the wait this Digitone II was first heard with. A buffer
+ * of 128 samples uses HEAR_LAG_TIGHT (256, about 5 ms): that was heard clean
+ * on OS 3.11, and the grid sits closer. A buffer bigger than 256 holds twice
+ * the block, and never less than HEAR_LAG. The Open MPC wrapper asks the
+ * engine for 128 frames at a time, so the real buffer size is the frame count
+ * on song_pos, which runs once per process() call. A 192- or 256-sample
+ * callback can pull two of those before USB runs, about 279 Digitone frames.
+ * 256 frames of spare is shorter than that pull, which is why a 128-buffer
+ * build went late and dry when the MPC buffer moved to 192 or 256.
  * A USB bundle is 4 blocks, about 0.6 ms. The two clocks are not the same, so
- * the spare drifts. Past HEAR_LAG + HEAR_NUDGE the read walks a hair faster
- * (about one cent). Under HEAR_LAG - HEAR_NUDGE it walks a hair slower, so a
- * thin spare can refill. A kick is a smooth loud wave, and a skip or a drop
- * to silence is a tick in it. A packet that is later than the spare repeats
- * the last sample for that moment. The read jumps forward only after a real
- * stall, half the ring, about 170 ms. Jumping any sooner is the tick.
+ * the spare drifts. Past the target + HEAR_NUDGE the read walks a hair faster
+ * (about one cent). Under the target - HEAR_NUDGE it walks a hair slower.
+ * That walk is only for a small drift. One cent closes about one Digitone
+ * frame every 46 ms, so a spare left a few hundred frames off takes many
+ * seconds. A buffer change, or a spare further out than one callback's worth
+ * of engine chunks, re-centres on the target with a short crossfade.
+ * A kick is a smooth loud wave, and a skip or a drop to silence is a tick in
+ * it. A packet that is later than the spare repeats the last sample for that
+ * moment. The read still only hard-corrects a real stall, half the ring,
+ * about 170 ms, and that correction is the same crossfade.
  * The sample at the read position is rebuilt with a short filter. A straight
  * line between two Digitone samples folds the bright top of a melody back
  * into the note, which is the crackle under a pad. Drums hide it. */
 #define HEAR_STEP ((48000u * 65536u) / 44100u)
 #define HEAR_LAG 512
+#define HEAR_LAG_TIGHT 256
+#define HEAR_LAG_MAX 4096
 #define HEAR_NUDGE 40
+#define HEAR_XFADE 48
 #define HEAR_TAPS 32
 #define HEAR_PHASES 256
 #define HEAR_CENTER (HEAR_TAPS / 2 - 1)
 _Static_assert(HEAR_LAG > HEAR_NUDGE, "the spare has to be deeper than the walk band");
-_Static_assert(HEAR_CAP / 2 > HEAR_LAG * 2, "a stall is longer than a short spare");
+_Static_assert(HEAR_LAG_TIGHT > HEAR_NUDGE, "the tight spare clears the walk band");
+_Static_assert(HEAR_LAG_TIGHT < HEAR_LAG, "a 128-sample buffer waits less than a 256-sample one");
+_Static_assert(HEAR_CAP / 2 > HEAR_LAG_MAX, "a stall is longer than the longest spare");
 _Static_assert(CAP_HEAR_LAG == HEAR_LAG, "the spare constant is shared");
+_Static_assert(HEAR_XFADE >= 16, "the crossfade is long enough to hide a splice");
 
 typedef struct {
     pthread_mutex_t lock;
@@ -112,6 +131,14 @@ typedef struct {
     uint32_t used; /* bits this copy has asked the reader to decode */
     uint32_t rpos, rfrac;
     int16_t hold[2]; /* last sample sent out; a dry moment repeats it */
+    int host_block; /* process() size from song_pos; 0 until the host says */
+    int host_rate; /* engine contract is 44100; a change re-centres with the block */
+    int lag_target; /* Digitone frames of spare for this block */
+    int recentre; /* block or rate changed; the next render fades onto the new spare */
+    int xfade; /* samples left blending the old read into the new one */
+    uint32_t xpos, xfrac;
+    int16_t xhold[2];
+    int dry; /* samples repeated because the spare was empty */
     int primed;
     int saw; /* this copy has played from the shared read */
     int saw_source; /* an old project set SOURCE; switch defaults must not add Main on top */
@@ -1254,6 +1281,8 @@ static void hear_on(probe_t *P) {
     use_apply(P);
     if (atomic_load(&g_alive) && !atomic_load(&g_exited)) {
         P->primed = 0;
+        P->xfade = 0;
+        P->recentre = 0;
         P->saw = 1;
         if (!g_owner) g_owner = P;
         pthread_mutex_lock(&P->lock);
@@ -1271,6 +1300,8 @@ static void hear_on(probe_t *P) {
     atomic_store(&g_exited, 0);
     atomic_store_explicit(&g_lamp, 1, memory_order_relaxed);
     P->primed = 0;
+    P->xfade = 0;
+    P->recentre = 0;
     P->rpos = 0;
     P->rfrac = 0;
     pthread_mutex_lock(&P->lock);
@@ -1726,6 +1757,8 @@ static void *create(const char *data_dir) {
     pthread_mutex_unlock(&g_mu);
     atomic_store_explicit(&P->mix, 1u, memory_order_relaxed); /* main, until a switch changes it */
     atomic_store_explicit(&P->level, 100, memory_order_relaxed);
+    P->lag_target = HEAR_LAG;
+    P->host_rate = 44100;
     snprintf(P->v, TXT, "off");
     snprintf(P->dev, TXT, "-");
     snprintf(P->claim, TXT, "-");
@@ -2240,6 +2273,138 @@ static void mix_source(uint32_t rp, uint32_t mask, int lim, int gain, int16_t *d
     }
 }
 
+/* Spare for the MPC buffer the host is actually calling process() with.
+ * 128 and below: 256 Digitone frames, the tight wait that stayed clean.
+ * Above that: twice the block, and at least HEAR_LAG. A 192-sample buffer
+ * is not given 384: one callback can still pull two 128-frame engine calls
+ * (about 279 Digitone frames) before USB refills, and 512 is the spare that
+ * already covers that pull. */
+static int lag_for_block(int block) {
+    int lag;
+    if (block <= 128) return HEAR_LAG_TIGHT;
+    if (block > HEAR_LAG_MAX / 2) block = HEAR_LAG_MAX / 2;
+    lag = block * 2;
+    if (lag < HEAR_LAG) lag = HEAR_LAG;
+    if (lag > HEAR_LAG_MAX) lag = HEAR_LAG_MAX;
+    return lag;
+}
+
+/* How far a spare may sit from the target before it is re-centred.
+ * The wrapper calls render() in 128-frame pieces and does not refresh the
+ * picture between them, so a settled spare reads high at the start of a
+ * callback by about one chunk per extra piece. The one-cent walk handles
+ * that. Anything past it is a real slip. */
+static int snap_distance(int block) {
+    int chunks, structural;
+    if (block < 1) block = 256;
+    if (block > HEAR_LAG_MAX / 2) block = HEAR_LAG_MAX / 2;
+    chunks = (block + 127) / 128;
+    structural = (chunks - 1) * 160;
+    if (structural < 0) structural = 0;
+    return structural + 96;
+}
+
+static uint32_t step_for_rate(int rate) {
+    if (rate < 8000) rate = 44100;
+    return (48000u * 65536u) / (uint32_t)rate;
+}
+
+/* song_pos brings the process() block size. The wrapper answers
+ * effSetBlockSize, effSetSampleRate and resume on its own; the next process
+ * block is the size after a buffer change, and the engine rate stays 44100
+ * unless a caller passes another one here. */
+static void note_host(probe_t *P, int block, int rate) {
+    int lag, moved = 0;
+    if (!P || block < 1) return;
+    if (rate < 8000 || rate > 192000) rate = 44100;
+    if (P->host_rate == 0) P->host_rate = 44100;
+    if (rate != P->host_rate) {
+        P->host_rate = rate;
+        moved = 1;
+    }
+    if (block != P->host_block) {
+        P->host_block = block;
+        moved = 1;
+    }
+    lag = lag_for_block(block);
+    if (lag != P->lag_target) {
+        P->lag_target = lag;
+        moved = 1;
+    }
+    if (moved && P->primed) P->recentre = 1;
+}
+
+/* One output pair at a read head. 0 means the head has caught the writer:
+ * the caller repeats the last sample and does not move this head. */
+static int hear_pair(uint32_t w, uint32_t rp, uint32_t rf, uint32_t mask, int lim,
+                     int gain, int16_t *dst) {
+    int sum[2];
+    if ((uint32_t)(w - rp) < 2) return 0;
+    sum[0] = 0;
+    sum[1] = 0;
+    if ((uint32_t)(w - rp) >= (uint32_t)(HEAR_CENTER + 3)) {
+        const int16_t *h = g_filt[rf >> 8];
+        uint32_t base = rp - (uint32_t)HEAR_CENTER;
+        for (int p = 0; p < lim; p++) {
+            if ((mask & (1u << p)) == 0) continue;
+            for (int ch = 0; ch < 2; ch++) {
+                int64_t acc = 0;
+                for (int t = 0; t < HEAR_TAPS; t++)
+                    acc += (int64_t)g_ring[(base + (uint32_t)t) & HEAR_MASK][p * 2 + ch] * h[t];
+                sum[ch] += acc >= 0 ? (int)((acc + 16384) >> 15)
+                                    : -(int)(((-acc) + 16384) >> 15);
+            }
+        }
+    } else {
+        int i0 = (int)(rp & HEAR_MASK);
+        int i1 = (int)((rp + 1) & HEAR_MASK);
+        int frac = (int)(rf >> 8);
+        for (int p = 0; p < lim; p++) {
+            if ((mask & (1u << p)) == 0) continue;
+            for (int ch = 0; ch < 2; ch++) {
+                int a = g_ring[i0][p * 2 + ch];
+                int b = g_ring[i1][p * 2 + ch];
+                sum[ch] += a + ((b - a) * frac) / 256;
+            }
+        }
+    }
+    for (int ch = 0; ch < 2; ch++) {
+        int v = sum[ch] * gain / 100;
+        if (v > 32767) v = 32767;
+        if (v < -32768) v = -32768;
+        dst[ch] = (int16_t)v;
+    }
+    return 1;
+}
+
+static void maybe_recenter(probe_t *P, uint32_t w) {
+    uint32_t target, behind, snap, off;
+    int changed, move;
+    if (!P->primed) return;
+    target = (uint32_t)P->lag_target;
+    changed = P->recentre;
+    P->recentre = 0;
+    if (w < target) return;
+    behind = w - P->rpos;
+    snap = (uint32_t)snap_distance(P->host_block);
+    off = behind > target ? behind - target : target - behind;
+    move = 0;
+    if (changed && off > (uint32_t)HEAR_NUDGE) move = 1;
+    if (behind > (uint32_t)(HEAR_CAP / 2)) move = 1;
+    else if (behind > target + snap) move = 1;
+    else if (!changed && behind + snap < target && behind > (uint32_t)(HEAR_CENTER + 8))
+        move = 1;
+    if (!move) return;
+    if (P->xfade > 0 && !changed && behind <= (uint32_t)(HEAR_CAP / 2)) return;
+    P->xpos = P->rpos;
+    P->xfrac = P->rfrac;
+    P->xhold[0] = P->hold[0];
+    P->xhold[1] = P->hold[1];
+    P->rpos = w - target;
+    P->rfrac = 0;
+    P->xfade = HEAR_XFADE;
+}
+
 static void render(void *inst, int16_t *out_lr, int frames) {
     probe_t *P = inst;
     if (!out_lr || frames < 1) return;
@@ -2251,6 +2416,8 @@ static void render(void *inst, int16_t *out_lr, int frames) {
         if (P->saw) {
             P->saw = 0;
             P->primed = 0;
+            P->xfade = 0;
+            P->recentre = 0;
             pthread_mutex_lock(&P->lock);
             if (!strcmp(P->v, "HEARING")) snprintf(P->v, TXT, "STOPPED");
             pthread_mutex_unlock(&P->lock);
@@ -2273,77 +2440,77 @@ static void render(void *inst, int16_t *out_lr, int frames) {
     uint32_t mask = atomic_load_explicit(&P->mix, memory_order_relaxed);
     if (lim < 32) mask &= (1u << lim) - 1u;
     if (!P->primed) {
-        if (w < HEAR_LAG) {
+        if (w < (uint32_t)P->lag_target) {
             cap_push(P, out_lr, frames, 0, 0, 0, 0);
             return;
         }
         P->primed = 1;
-        P->rpos = w - HEAR_LAG;
+        P->rpos = w - (uint32_t)P->lag_target;
         P->rfrac = 0;
         P->hold[0] = 0;
         P->hold[1] = 0;
+        P->xfade = 0;
+        P->recentre = 0;
     }
-    if ((uint32_t)(w - P->rpos) > (uint32_t)(HEAR_CAP / 2)) {
-        P->rpos = w - HEAR_LAG;
-        P->rfrac = 0;
-    }
+    maybe_recenter(P, w);
     {
         uint32_t behind = (uint32_t)(w - P->rpos);
-        uint32_t step = HEAR_STEP;
+        uint32_t target = (uint32_t)P->lag_target;
+        uint32_t step = step_for_rate(P->host_rate);
         uint32_t cap_rp = P->rpos, cap_rf = P->rfrac;
         int cap_skip = 0, cap_keep = 0;
         int gain = atomic_load_explicit(&P->level, memory_order_relaxed);
         if (P->cap) cap_take_span(P->cap, frames, &cap_skip, &cap_keep);
-        if (behind > (uint32_t)HEAR_LAG + (uint32_t)HEAR_NUDGE)
-            step += 32u;
-        else if (behind < (uint32_t)HEAR_LAG - (uint32_t)HEAR_NUDGE)
-            step -= 32u;
+        /* The fade already moved the head. The one-cent walk is only the
+         * small drift around the target, and both heads of a fade share it
+         * so the blend does not shear. */
+        if (P->xfade == 0) {
+            if (behind > target + (uint32_t)HEAR_NUDGE)
+                step += 32u;
+            else if (behind + (uint32_t)HEAR_NUDGE < target)
+                step -= 32u;
+        }
         for (int i = 0; i < frames; i++) {
             uint32_t rp_before = P->rpos;
+            int16_t neu[2];
             /* A 256-sample block walks further than the snapshot taken at the
              * start. Look again before the spare looks empty, or the end of
              * every block repeats a sample. */
             if ((uint32_t)(w - P->rpos) < (uint32_t)(HEAR_CENTER + 3))
                 w = atomic_load_explicit(&g_w, memory_order_acquire);
-            if ((uint32_t)(w - P->rpos) < 2) {
+            if (!hear_pair(w, P->rpos, P->rfrac, mask, lim, gain, neu)) {
+                P->dry++;
                 out_lr[i * 2] = P->hold[0];
                 out_lr[i * 2 + 1] = P->hold[1];
                 continue;
             }
-            int sum[2] = { 0, 0 };
-            int ahead = (uint32_t)(w - P->rpos) >= (uint32_t)(HEAR_CENTER + 3);
-            if (ahead) {
-                const int16_t *h = g_filt[P->rfrac >> 8];
-                uint32_t base = P->rpos - (uint32_t)HEAR_CENTER;
-                for (int p = 0; p < lim; p++) {
-                    if ((mask & (1u << p)) == 0) continue;
-                    for (int ch = 0; ch < 2; ch++) {
-                        int64_t acc = 0;
-                        for (int t = 0; t < HEAR_TAPS; t++)
-                            acc += (int64_t)g_ring[(base + (uint32_t)t) & HEAR_MASK][p * 2 + ch] * h[t];
-                        sum[ch] += acc >= 0 ? (int)((acc + 16384) >> 15)
-                                            : -(int)(((-acc) + 16384) >> 15);
-                    }
+            if (P->xfade > 0) {
+                int16_t old[2];
+                int up = P->xfade;
+                int dn = HEAR_XFADE - up;
+                if (!hear_pair(w, P->xpos, P->xfrac, mask, lim, gain, old)) {
+                    old[0] = P->xhold[0];
+                    old[1] = P->xhold[1];
+                } else {
+                    uint32_t xacc = P->xfrac + step;
+                    P->xpos += xacc >> 16;
+                    P->xfrac = xacc & 0xffff;
+                    P->xhold[0] = old[0];
+                    P->xhold[1] = old[1];
                 }
+                for (int ch = 0; ch < 2; ch++) {
+                    int v = ((int)old[ch] * up + (int)neu[ch] * dn) / HEAR_XFADE;
+                    if (v > 32767) v = 32767;
+                    if (v < -32768) v = -32768;
+                    out_lr[i * 2 + ch] = (int16_t)v;
+                    P->hold[ch] = (int16_t)v;
+                }
+                P->xfade--;
             } else {
-                int i0 = (int)(P->rpos & HEAR_MASK);
-                int i1 = (int)((P->rpos + 1) & HEAR_MASK);
-                int frac = (int)(P->rfrac >> 8);
-                for (int p = 0; p < lim; p++) {
-                    if ((mask & (1u << p)) == 0) continue;
-                    for (int ch = 0; ch < 2; ch++) {
-                        int a = g_ring[i0][p * 2 + ch];
-                        int b = g_ring[i1][p * 2 + ch];
-                        sum[ch] += a + ((b - a) * frac) / 256;
-                    }
-                }
-            }
-            for (int ch = 0; ch < 2; ch++) {
-                int v = sum[ch] * gain / 100;
-                if (v > 32767) v = 32767;
-                if (v < -32768) v = -32768;
-                out_lr[i * 2 + ch] = (int16_t)v;
-                P->hold[ch] = (int16_t)v;
+                out_lr[i * 2] = neu[0];
+                out_lr[i * 2 + 1] = neu[1];
+                P->hold[0] = neu[0];
+                P->hold[1] = neu[1];
             }
             uint32_t acc = P->rfrac + step;
             P->rpos += acc >> 16;
@@ -2388,6 +2555,7 @@ void tributary_host_time(void *inst, double ppq, double bpm, int playing, int fr
 }
 
 static void song_pos(void *inst, double ppq, double bpm, int playing, int frames) {
+    note_host(inst, frames, 44100);
     tributary_host_time(inst, ppq, bpm, playing, frames, 4, 4, -1.0, 0, 0.0, 0.0);
 }
 

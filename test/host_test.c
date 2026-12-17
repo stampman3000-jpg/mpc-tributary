@@ -19,6 +19,60 @@ static void check(int ok, const char *what) {
     if (!ok) failures++;
 }
 
+static char tmsg[180];
+
+static int iabs(int v) { return v < 0 ? -v : v; }
+
+static uint32_t host_dn(int frames, uint32_t *frac) {
+    uint64_t acc = (uint64_t)(*frac) + (uint64_t)frames * (uint64_t)HEAR_STEP;
+    *frac = (uint32_t)(acc & 0xffffu);
+    return (uint32_t)(acc >> 16);
+}
+
+static void usb_write(uint32_t n) {
+    uint32_t w = atomic_load(&g_w);
+    for (uint32_t i = 0; i < n; i++) {
+        int16_t s = (int16_t)(8000 + (((w + i) * 5u) & 4095u));
+        g_ring[(w + i) & HEAR_MASK][0] = s;
+        g_ring[(w + i) & HEAR_MASK][1] = s;
+    }
+    atomic_store(&g_w, w + n);
+}
+
+/* The wrapper pulls render() in 128-frame pieces. One host block is `block` frames. */
+static void wrapper_period(const mpc_engine_t *e, void *inst, int *pos, int block, int16_t *scratch) {
+    for (int i = 0; i < block; i++) {
+        if (*pos >= 128) {
+            e->render(inst, scratch, 128);
+            *pos = 0;
+        }
+        (*pos)++;
+    }
+}
+
+static int spare_of(const probe_t *P) {
+    return (int)(atomic_load(&g_w) - P->rpos);
+}
+
+static void host_periods(const mpc_engine_t *e, void *inst, int *pos, int block,
+                         int periods, int late_at, uint32_t *frac, int16_t *scratch) {
+    int owed = 0;
+    for (int n = 0; n < periods; n++) {
+        uint32_t del;
+        e->song_pos(inst, 0.0, 120.0, 1, block);
+        wrapper_period(e, inst, pos, block, scratch);
+        del = host_dn(block, frac);
+        if (late_at >= 0 && n == late_at && del > 64u) {
+            owed = 64;
+            del -= 64u;
+        } else if (owed) {
+            del += (uint32_t)owed;
+            owed = 0;
+        }
+        if (del) usb_write(del);
+    }
+}
+
 static void sh(const char *cmd) {
     if (system(cmd) != 0) { fprintf(stderr, "setup failed: %s\n", cmd); exit(2); }
 }
@@ -356,8 +410,9 @@ int main(void) {
         e->set_param(kick, "active", "1");
         e->render(kick, out, 16);
         before = out[30];
-        /* Fatter than the old 7 ms jump, and not a stall. */
-        atomic_store(&g_w, K->rpos + (uint32_t)HEAR_LAG * 2u + 80u);
+        /* Just outside the walk band. A long spare is faded back in the
+         * buffer test below; this one must stay a walk, or the kick steps. */
+        atomic_store(&g_w, K->rpos + (uint32_t)K->lag_target + (uint32_t)HEAR_NUDGE + 24u);
         e->render(kick, out, 64);
         across = out[0] - before;
         if (across < 0) across = -across;
@@ -367,7 +422,7 @@ int main(void) {
             if (d > max_step) max_step = d;
         }
         check(across <= 2 && max_step <= 2,
-              "a fat spare is walked, not jumped, so a low kick is not cut");
+              "a small fat spare is walked, not jumped, so a low kick is not cut");
         for (i = 0; i < 32; i++) {
             g_ring[(K->rpos + (uint32_t)i) & HEAR_MASK][0] = 18000;
             g_ring[(K->rpos + (uint32_t)i) & HEAR_MASK][1] = 18000;
@@ -732,6 +787,111 @@ int main(void) {
         check(!strcmp(s1, "100"), "old T1 chunk defaults cap_sync to 100 ms");
         e->destroy(a);
         e->destroy(b);
+    }
+
+    {
+        /* MPC buffer sizes, the way the wrapper calls the engine: song_pos gets the
+         * real block, then render runs in 128-frame pieces. USB is delivered after
+         * the block, which is the worst case on the audio thread. */
+        void *lag = e->create(NULL);
+        probe_t *L = lag;
+        int16_t scratch[256];
+        int pos = 128;
+        uint32_t frac = 0;
+        int blocks[4] = { 128, 192, 256, 512 };
+        int wants[4] = { 256, 512, 512, 1024 };
+        int i;
+        for (i = 0; i < HEAR_CAP; i++) {
+            g_ring[i][0] = (int16_t)(5000 + (i & 2047));
+            g_ring[i][1] = g_ring[i][0];
+        }
+        atomic_store(&g_exited, 0);
+        atomic_store(&g_alive, 1);
+        atomic_store(&g_w, 8000);
+        e->set_param(lag, "active", "1");
+        L->dry = 0;
+        for (i = 0; i < 4; i++) {
+            int dry0 = L->dry;
+            int behind, err;
+            host_periods(e, lag, &pos, blocks[i], 36, 12, &frac, scratch);
+            behind = spare_of(L);
+            err = iabs(behind - L->lag_target);
+            snprintf(tmsg, sizeof tmsg,
+                     "buffer %d keeps its spare (target %d, behind %d, dry %d)",
+                     blocks[i], L->lag_target, behind, L->dry - dry0);
+            check(L->lag_target == wants[i] && L->dry == dry0 && err <= snap_distance(blocks[i]), tmsg);
+        }
+        {
+            int behind;
+            L->dry = 0;
+            host_periods(e, lag, &pos, 256, 24, -1, &frac, scratch);
+            e->song_pos(lag, 0.0, 120.0, 1, 128);
+            wrapper_period(e, lag, &pos, 128, scratch);
+            usb_write(host_dn(128, &frac));
+            behind = spare_of(L);
+            snprintf(tmsg, sizeof tmsg,
+                     "256 -> 128 is back on the tight spare after one block (behind %d, target %d, dry %d)",
+                     behind, L->lag_target, L->dry);
+            check(L->lag_target == 256 && L->dry == 0 && iabs(behind - 256) < 140, tmsg);
+            host_periods(e, lag, &pos, 128, 16, 4, &frac, scratch);
+            behind = spare_of(L);
+            snprintf(tmsg, sizeof tmsg,
+                     "256 -> 128 stays tight within 50 ms (behind %d, dry %d)",
+                     behind, L->dry);
+            check(L->dry == 0 && iabs(behind - 256) < 140 && behind < 400, tmsg);
+        }
+        {
+            int behind;
+            int dry0;
+            host_periods(e, lag, &pos, 128, 12, -1, &frac, scratch);
+            dry0 = L->dry;
+            e->song_pos(lag, 0.0, 120.0, 1, 256);
+            wrapper_period(e, lag, &pos, 256, scratch);
+            usb_write(host_dn(256, &frac));
+            behind = spare_of(L);
+            snprintf(tmsg, sizeof tmsg,
+                     "128 -> 256 takes the long spare without a dry read (behind %d, target %d, dry %d)",
+                     behind, L->lag_target, L->dry - dry0);
+            check(L->lag_target == 512 && L->dry == dry0 && iabs(behind - 512) < 140, tmsg);
+        }
+        e->destroy(lag);
+        atomic_store(&g_alive, 0);
+    }
+    {
+        /* A far spare fades. The first sample stays on the wave we were playing,
+         * and the read is on the target afterwards instead of walking there. */
+        void *far = e->create(NULL);
+        probe_t *F = far;
+        int16_t out[128];
+        int i, before, across = 0, max_step = 0;
+        uint32_t r0, moved;
+        for (i = 0; i < HEAR_CAP; i++) {
+            g_ring[i][0] = (int16_t)(4000 + i / 2);
+            g_ring[i][1] = g_ring[i][0];
+        }
+        atomic_store(&g_exited, 0);
+        atomic_store(&g_alive, 1);
+        atomic_store(&g_w, 6000);
+        e->set_param(far, "active", "1");
+        e->render(far, out, 32);
+        before = out[62];
+        r0 = F->rpos;
+        atomic_store(&g_w, F->rpos + (uint32_t)F->lag_target + 800u);
+        e->render(far, out, 64);
+        across = out[0] - before;
+        if (across < 0) across = -across;
+        for (i = 2; i < 128; i += 2) {
+            int d = out[i] - out[i - 2];
+            if (d < 0) d = -d;
+            if (d > max_step) max_step = d;
+        }
+        moved = F->rpos - r0;
+        snprintf(tmsg, sizeof tmsg,
+                 "a far spare fades onto the target (step %d, first %d, moved %u, behind %d)",
+                 max_step, across, moved, spare_of(F));
+        check(across <= 8 && max_step <= 40 && moved > 400 && iabs(spare_of(F) - F->lag_target) < 160, tmsg);
+        e->destroy(far);
+        atomic_store(&g_alive, 0);
     }
 
     e->destroy(inst);

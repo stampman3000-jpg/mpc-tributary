@@ -14,9 +14,9 @@
 #define CAP_MAX_FRAMES (128 * 4 * 48000)
 #define CAP_BAR_COUNT 12
 
-/* Monitoring sits this many Digitone frames (48 kHz) behind the newest sample.
- * probe.c's HEAR_LAG must stay the same number. At 44.1 kHz that wait is
- * CAP_LATENCY_SAMPLES of the file, about 11 ms, enough for a 256-sample block. */
+/* Nominal spare for a 192- or 256-sample MPC buffer, in Digitone frames.
+ * probe.c's HEAR_LAG stays this number. A 128-sample buffer waits half of it.
+ * At 44.1 kHz this wait is CAP_LATENCY_SAMPLES of the file, about 11 ms. */
 #define CAP_HEAR_LAG 512
 #define CAP_LATENCY_SAMPLES ((CAP_HEAR_LAG * CAP_SR + 24000) / 48000)
 #define CAP_DEFAULT_SYNC_MS 100
