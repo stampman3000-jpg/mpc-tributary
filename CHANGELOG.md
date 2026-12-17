@@ -2,5 +2,6 @@
 
 ## 1.4.0
 
-- Added the 64 × 64 Track Edit icon on the MPC Main screen (keeping the pre-1.4.0 TRIBUTARY and CAPTURE screen layout).
-- Includes the Capture work from the local 1.3.1 builds (Clip Bridge POS sync, Sync ms latency compensation, Bars 1..128).
+- Capture removed. Use the MPC sampler or Recorder.
+- SDK 1.2 packaging.
+- Track Edit and Sounds tile art.

@@ -18,7 +18,7 @@ def warn_about_doc_versions(version, vendor):
         r"(?:--version\s+v?|version string to\s+\x60|/releases/(?:tag|download)/v|\x60v|Tributary-)"
         r"(\d+\.\d+\.\d+)(?=[^\d.]|$)", re.IGNORECASE,
     )
-    docs = (Path("README.md"), Path("INSTALL.md"), Path("CAPTURE.md"), *sorted(Path("docs").rglob("*.md")))
+    docs = (Path("README.md"), Path("INSTALL.md"), *sorted(Path("docs").rglob("*.md")))
     for doc in docs:
         if not doc.is_file():
             continue

@@ -428,6 +428,65 @@ int main(void) {
         e->destroy(d);
     }
 
+    /* Published 1.3.0 saved "T1 <level> <active> <mix>". A 1.4.0 project
+     * that still carried the extra fields saved "T2" (bars) or "T3" (bars
+     * and sync ms) with those same three fields first. The extra fields
+     * must not move the row, and writing the old slots afterwards must not
+     * either. An active T3 is checked with the shared read faked, the same
+     * way the ACTIVE round-trip above is. */
+    {
+        void *a, *b, *c;
+        int want[] = {1,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0};
+        fresh_restore(e, "T1 73 0 20021", &a);
+        fresh_restore(e, "T2 73 0 20021 16", &b);
+        fresh_restore(e, "T3 73 0 20021 32 140", &c);
+        check(routes_match(a, e, want) && routes_match(b, e, want) && routes_match(c, e, want),
+              "a 1.3.0 chunk and a 1.4.0 chunk with extra fields restore the same routes");
+        check(num_param(a, e, "level") == 73 && num_param(b, e, "level") == 73
+              && num_param(c, e, "level") == 73,
+              "those chunks restore the same level");
+        check(num_param(a, e, "active") == 0 && num_param(b, e, "active") == 0
+              && num_param(c, e, "active") == 0,
+              "those chunks restore the same inactive state");
+        e->set_param(c, "cap_arm", "1");
+        e->set_param(c, "cap_cancel", "1");
+        e->set_param(c, "cap_len", "0");
+        e->set_param(c, "cap_sync", "0");
+        check(routes_match(c, e, want) && num_param(c, e, "level") == 73
+              && num_param(c, e, "active") == 0,
+              "writing the old extra slots does not move the restored row");
+        e->destroy(a);
+        e->destroy(b);
+        e->destroy(c);
+    }
+    {
+        void *w;
+        atomic_store(&g_exited, 0);
+        atomic_store(&g_alive, 1);
+        g_owner = NULL;
+        fresh_restore(e, "T3 60 1 20 8 200", &w);
+        check(num_param(w, e, "active") == 1 && num_param(w, e, "level") == 60
+              && sw_on(w, e, 5) == 1 && sw_on(w, e, 0) == 0,
+              "an active 1.4.0 chunk restores level, active, and the mix");
+        check(atomic_load(&g_use[5]) == 1 && atomic_load(&g_use[0]) == 0,
+              "that restore decodes the saved output and not the extra fields");
+        e->set_param(w, "cap_arm", "1");
+        check(sw_on(w, e, 5) == 1 && num_param(w, e, "level") == 60 && num_param(w, e, "active") == 1,
+              "arming after an active restore does not move the row");
+        atomic_store(&g_alive, 0);
+        e->set_param(w, "active", "0");
+        e->destroy(w);
+    }
+    {
+        void *kept = e->create(NULL);
+        e->set_param(kept, "level", "12");
+        e->set_param(kept, "s3", "1");
+        e->set_param(kept, "state", "T3 90 1 1 9 10"); /* 9 is not one of the stored bar counts */
+        check(num_param(kept, e, "level") == 12 && sw_on(kept, e, 3) == 1 && sw_on(kept, e, 0) == 1,
+              "a 1.4.0 chunk with a bad extra field is refused whole");
+        e->destroy(kept);
+    }
+
     /* A buffer too small for the line is refused whole, not truncated. */
     {
         void *c = e->create(NULL);

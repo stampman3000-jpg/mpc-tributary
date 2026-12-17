@@ -517,20 +517,16 @@ int main(void) {
         int i, same = 1;
         check(e->song_pos != 0, "transport hook is present");
         e->get_param(a, "cap_status", st, 64);
-        check(!strcmp(st, "Needs Clip Bridge"), "capture reports Needs Clip Bridge without socket");
+        e->get_param(a, "cap_path", path, sizeof path);
+        e->get_param(a, "cap_arm", st, 64);
+        check(!strcmp(st, "0") && path[0] == '\0' && !cap_arm_on(((probe_t *)a)->cap),
+              "the old slots stay disarmed and name no folder");
         e->set_param(b, "cap_dir", "/tmp/opfix-cap");
         e->set_param(b, "cap_arm", "1");
-        e->get_param(b, "cap_status", st, 64);
-        check(!strcmp(st, "Needs Clip Bridge"), "arm does nothing when Clip Bridge is absent");
-        cap_set_cb_socket(((probe_t *)a)->cap, NULL);
-        cap_set_require_cb(((probe_t *)a)->cap, 0);
-        cap_set_cb_socket(((probe_t *)b)->cap, NULL);
-        cap_set_require_cb(((probe_t *)b)->cap, 0);
-        e->get_param(a, "cap_status", st, 64);
-        check(!strcmp(st, "Idle"), "capture starts idle when Clip Bridge requirement disabled");
-        e->get_param(a, "cap_path", path, sizeof path);
-        check(!strcmp(path, "/media/EOS_DIGITAL/Tributary Captures"),
-              "capture folder follows the drive the plugin loaded from");
+        e->get_param(b, "cap_arm", st, 64);
+        check(!strcmp(st, "0") && cap_code(((probe_t *)b)->cap) == CAP_IDLE
+              && cap_last_file(((probe_t *)b)->cap)[0] == '\0',
+              "arming the old slots does not start a take or write a file");
         for (i = 0; i < HEAR_CAP; i++) {
             g_ring[i][0] = 7000;
             g_ring[i][1] = -7000;
@@ -541,20 +537,19 @@ int main(void) {
         e->set_param(b, "active", "1");
         atomic_store(&g_w, 4000);
         e->set_param(b, "cap_arm", "1");
-        e->get_param(b, "cap_status", st, 64);
-        check(!strcmp(st, "Armed"), "arm waits for the bar");
         e->song_pos(b, 0.5, 120.0, 0, 32);
         e->render(a, oa, 32);
         e->render(b, ob, 32);
         for (i = 0; i < 64; i++) if (oa[i] != ob[i]) same = 0;
-        check(same && oa[0] == 7000 && oa[1] == -7000, "arming capture does not change the monitored audio");
+        check(same && oa[0] == 7000 && oa[1] == -7000, "arming the old slots does not change the monitored audio");
         e->set_param(a, "level", "50");
         e->render(a, oa, 32);
         check(oa[0] == 3500 && oa[1] == -3500, "level 50 is half of this copy's mix");
         e->set_param(a, "level", "100");
         e->set_param(b, "cap_cancel", "1");
-        e->get_param(b, "cap_status", st, 64);
-        check(!strcmp(st, "Cancelled"), "cancel drops the take");
+        e->get_param(b, "cap_arm", st, 64);
+        check(!strcmp(st, "0") && cap_code(((probe_t *)b)->cap) == CAP_IDLE,
+              "cancel leaves the old slots disarmed");
         e->destroy(a);
         e->destroy(b);
         atomic_store(&g_alive, 0);
@@ -682,76 +677,35 @@ int main(void) {
         check(ok, "all 12 Bars steps round-trip through cap_len and state save/reload");
     }
     {
-        /* Re-arming via set_param("cap_arm", "1") with NO "0" sent in between
-         * must work after Saved, Error, and Cancelled, and drop cap_arm back to 0. */
-        char cap_dir[] = "/tmp/tributary-rearm-XXXXXX";
-        if (mkdtemp(cap_dir)) {
-            void *rc = e->create(NULL);
-            probe_t *rp = (probe_t *)rc;
-            char f1[1024], f2[1024], arm_s[16], rev1[32], rev2[32];
-            int16_t dummy[512];
-            for (int i = 0; i < 256; i++) {
-                dummy[i * 2] = (int16_t)(1000 + i);
-                dummy[i * 2 + 1] = (int16_t)(-1000 - i);
-            }
-            e->set_param(rc, "cap_dir", cap_dir);
-            e->set_param(rc, "cap_len", "0"); /* 1 bar */
-            e->set_param(rc, "cap_latency", "0");
-            cap_set_cb_socket(rp->cap, NULL);
-            cap_set_require_cb(rp->cap, 0);
-            cap_set_rate(rp->cap, 44100);
-
-            /* Take 1: Arm with "1", record, save. */
-            e->set_param(rc, "cap_arm", "1");
-            e->get_param(rc, "display_rev", rev1, sizeof rev1);
-            double ppq = 0.0;
-            for (int b = 0; b < 400; b++) {
-                if (cap_code(rp->cap) == CAP_SAVED) break;
-                if (cap_code(rp->cap) == CAP_RECORDING && !cap_arm_on(rp->cap)) break;
-                e->song_pos(rc, ppq, 120.0, 1, 256);
-                cap_audio(rp->cap, dummy, 256);
-                ppq += 256.0 * 120.0 / (60.0 * 44100.0);
-            }
-            check(cap_wait(rp->cap, 4000) == CAP_SAVED, "re-arm test: first take saves");
-            snprintf(f1, sizeof f1, "%s", cap_last_file(rp->cap));
-            e->get_param(rc, "cap_arm", arm_s, sizeof arm_s);
-            e->get_param(rc, "display_rev", rev2, sizeof rev2);
-            check(!strcmp(arm_s, "0") && strcmp(rev1, rev2) != 0,
-                  "after Saved, cap_arm drops to 0 and display_rev advances");
-
-            /* Take 2: Press Arm ("1") with NO "0" sent in between. */
-            e->set_param(rc, "cap_arm", "1");
-            check(cap_code(rp->cap) == CAP_ARMED,
-                  "pressing Arm again after Saved (no 0 sent) re-arms");
-            ppq = 0.0;
-            for (int b = 0; b < 400; b++) {
-                if (cap_code(rp->cap) == CAP_SAVED) break;
-                if (cap_code(rp->cap) == CAP_RECORDING && !cap_arm_on(rp->cap)) break;
-                e->song_pos(rc, ppq, 120.0, 1, 256);
-                cap_audio(rp->cap, dummy, 256);
-                ppq += 256.0 * 120.0 / (60.0 * 44100.0);
-            }
-            check(cap_wait(rp->cap, 4000) == CAP_SAVED, "re-arm test: second take saves");
-            snprintf(f2, sizeof f2, "%s", cap_last_file(rp->cap));
-            check(f1[0] && f2[0] && strcmp(f1, f2) != 0,
-                  "second take writes a new, distinct WAV file");
-
-            /* Re-arm after Error (stop mid-take), no "0" sent. */
-            e->set_param(rc, "cap_arm", "1");
-            e->song_pos(rc, 0.0, 120.0, 1, 256);
-            e->song_pos(rc, 0.01, 120.0, 0, 256); /* CAP_ERR_STOP */
-            check(cap_code(rp->cap) == CAP_ERROR, "stop mid-take sets CAP_ERROR");
-            e->set_param(rc, "cap_arm", "1");
-            check(cap_code(rp->cap) == CAP_ARMED, "pressing Arm after Error re-arms");
-
-            /* Re-arm after Cancel, no "0" sent. */
-            e->set_param(rc, "cap_cancel", "1");
-            check(cap_code(rp->cap) == CAP_CANCELLED, "cancel sets CAP_CANCELLED");
-            e->set_param(rc, "cap_arm", "1");
-            check(cap_code(rp->cap) == CAP_ARMED, "pressing Arm after Cancel re-arms");
-
-            e->destroy(rc);
+        /* Clock, arm, and a direct write must leave the row alone and write nothing. */
+        void *rc = e->create(NULL);
+        probe_t *rp = (probe_t *)rc;
+        char arm_s[16];
+        int16_t dummy[512];
+        for (int i = 0; i < 256; i++) {
+            dummy[i * 2] = (int16_t)(1000 + i);
+            dummy[i * 2 + 1] = (int16_t)(-1000 - i);
         }
+        e->set_param(rc, "level", "40");
+        e->set_param(rc, "s5", "1");
+        e->set_param(rc, "cap_dir", "/tmp/opfix-cap");
+        e->set_param(rc, "cap_len", "0");
+        e->set_param(rc, "cap_arm", "1");
+        e->song_pos(rc, 0.0, 120.0, 1, 256);
+        e->render(rc, dummy, 256);
+        cap_audio(rp->cap, dummy, 256);
+        cap_write(rp->cap, dummy, 32);
+        e->set_param(rc, "cap_cancel", "1");
+        e->set_param(rc, "cap_arm", "1");
+        e->get_param(rc, "cap_arm", arm_s, sizeof arm_s);
+        e->get_param(rc, "s5", r[0], 64);
+        e->get_param(rc, "level", r[1], 64);
+        check(!strcmp(arm_s, "0") && cap_code(rp->cap) == CAP_IDLE
+              && cap_last_file(rp->cap)[0] == '\0',
+              "arm, clock, and write leave no file and stay idle");
+        check(!strcmp(r[0], "1") && !strcmp(r[1], "40"),
+              "arm, clock, and write do not move the level or the routes");
+        e->destroy(rc);
     }
     {
         /* Sync ms param: default 100, range 0..300, T3 save/reload, old chunks default to 100. */

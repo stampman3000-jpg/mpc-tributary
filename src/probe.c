@@ -102,7 +102,7 @@ static int repair_seq_link(void);
 #define HEAR_CENTER (HEAR_TAPS / 2 - 1)
 _Static_assert(HEAR_LAG > HEAR_NUDGE, "the spare has to be deeper than the walk band");
 _Static_assert(HEAR_CAP / 2 > HEAR_LAG * 2, "a stall is longer than a short spare");
-_Static_assert(CAP_HEAR_LAG == HEAR_LAG, "capture waits out the same spare the monitor uses");
+_Static_assert(CAP_HEAR_LAG == HEAR_LAG, "the spare constant is shared");
 
 typedef struct {
     pthread_mutex_t lock;
@@ -119,7 +119,6 @@ typedef struct {
     int switches_live; /* host audio has started, so a switch move is the player, not a default */
     char v[TXT], dev[TXT], claim[TXT], rel[TXT], mid[TXT], logst[TXT];
     cap_t *cap;
-    int cap_arm_held;
     int cap_len_owned;
     int cap_sync_owned;
     int legacy_bars_pending;
@@ -1771,6 +1770,8 @@ static void midi(void *inst, const uint8_t *msg, int len) { (void)inst; (void)ms
  * load. The chunk is one short line, version-tagged, with no NUL in it:
  *
  *   T1 <level> <active> <mix>
+ *   T2 <level> <active> <mix> <bars>
+ *   T3 <level> <active> <mix> <bars> <sync ms>
  *
  *   level   0-100, this copy's track level.
  *   active  0 or 1, whether this copy is playing.
@@ -1782,6 +1783,9 @@ static void midi(void *inst, const uint8_t *msg, int len) { (void)inst; (void)ms
  *           TB_MAX are dropped, never moved onto another output; bits
  *           below TB_MAX but past the connected map are kept and saved
  *           again.
+ *   bars    one of 1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128. Stored so an
+ *           old line still round-trips. It does not change the mix.
+ *   sync ms 0-300. Stored the same way. It does not change the mix.
  *
  * Anything that does not parse exactly - wrong version, a missing or extra
  * separator, an unreadable or out-of-range field, junk at the end - is
@@ -1977,23 +1981,15 @@ static void set_param(void *inst, const char *key, const char *val) {
                 cap_set_len_index(P->cap, idx);
             }
         }
-    } else if (!strcmp(key, "cap_arm")) {
-        int on = atof(val) > 0.5;
-        if (on && P->cap && !cap_arm_on(P->cap)) {
-            const tb_dev *d = tb_current();
-            cap_set_tag(P->cap, d && d->name ? d->name : "");
-            cap_arm(P->cap);
-            atomic_fetch_add_explicit(&g_rev, 1, memory_order_relaxed);
-        }
-        P->cap_arm_held = P->cap ? cap_arm_on(P->cap) : 0;
+    } else if (!strcmp(key, "cap_arm") || !strcmp(key, "cap_cancel")) {
+        /* The slots stay so an old project still addresses them.
+         * They do not start a take or write a file. */
     } else if (!strcmp(key, "cap_src")) {
         if (P->cap) cap_set_source(P->cap, (int)atof(val));
     } else if (!strcmp(key, "cap_dest")) {
         if (P->cap) cap_set_dest(P->cap, (int)atof(val));
     } else if (!strcmp(key, "cap_auto")) {
         if (P->cap) cap_set_auto(P->cap, atof(val) > 0.5);
-    } else if (!strcmp(key, "cap_cancel")) {
-        if (P->cap && atof(val) > 0.5) cap_cancel(P->cap);
     } else if (!strcmp(key, "cap_dir")) {
         if (P->cap) cap_set_override(P->cap, val);
     } else if (!strcmp(key, "cap_latency")) {

@@ -1,6 +1,6 @@
 # Tributary
 
-Bring Elektron Overbridge outputs straight into an MPC track over USB and capture a take in whole bars.
+Bring Elektron Overbridge outputs straight into an MPC track over USB.
 
 [![MPC Plugins](https://mpcplugins.github.io/badge/tributary.svg)](https://thediskking.com/plugins/tributary/)
 [![CI](https://github.com/stampman3000-jpg/mpc-tributary/actions/workflows/ci.yml/badge.svg)](https://github.com/stampman3000-jpg/mpc-tributary/actions/workflows/ci.yml)
@@ -17,7 +17,7 @@ Tributary is a small Overwitch rework for MPC standalone. Several copies can sit
 - Eight copies is the maximum in one project unless Hakai is installed. That is the MPC's own plugin limit.
 - Other Overbridge machines are listed and untested. Only the Digitone II has been heard. Testers are welcome. Analog Rytm MKI, Analog Four MKI and Analog Keys are unsupported, same as Overwitch. They use the older Overbridge 1 link, and Tributary only speaks the interrupt one.
 - You can only listen on the plugin track. The sound comes out of the track Tributary sits on. It is not a separate USB audio device. One copy sums the switches that are on.
-- Recording. A project bounce does not grab this USB audio. The track you hear is resampled from the machine's 48 kHz to the MPC's 44.1 kHz. Capture writes the machine's own 48 kHz samples for the switches that are on, locked to a whole number of bars. Resample the track to record exactly what it played. [Capture guide](CAPTURE.md)
+- Recording. A project bounce does not grab this USB audio. The track you hear is resampled from the machine's 48 kHz to the MPC's 44.1 kHz. To keep a take, use the MPC sampler or [Recorder](https://github.com/stampman3000-jpg/mpc-recorder).
 - Use the MPC as the clock. Set the Digitone to follow MIDI clock and press play on the MPC. The Digitone can be the clock instead. Play and tempo do reach the MPC, and they wobble, because the clock shares the USB cable with the audio. The screen says **MPC is the clock** along the bottom for this reason.
 
 ## What you need
@@ -45,15 +45,9 @@ Take the plugin off the track when you are finished. The last copy releases the 
 
 The switch names follow the connected device. Maps for Digitakt, Digitakt II, Digitone, Digitone Keys, Syntakt, Analog Rytm MKII, Analog Four MKII, and Analog Heat (including MKII and +FX) come from Overwitch's device list. They are untested. Digitakt II uses the same outputs as Digitone II.
 
-## Capture
-
-The second tab records the selected outputs for 1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, or 128 bars and writes a 24-bit 48 kHz WAV. Capture requires [MPC Clip Bridge](https://github.com/stampman3000-jpg/mpc-clip-bridge) on MPC OS `3.10.1.12` so it can lock step 1 to the MPC's real 960-PPQ sequencer clock (the VST2 host's `ppqPos` wraps early by a varying amount and cannot locate step 1 reliably). [Capture controls and file locations](CAPTURE.md)
-
 ## Install
 
-Install Tributary with the OpenMPC Plugin Manager or get the **1.3.0** release from GitHub. [Tributary catalogue page](https://open-mpc.github.io/p/tributary.html) · [Plugin Manager setup](https://open-mpc.github.io/install.html) · [Tributary 1.3.0](https://github.com/stampman3000-jpg/mpc-tributary/releases/tag/v1.3.0)
-
-For the local 1.4.0 build:
+Install Tributary with the OpenMPC Plugin Manager, or unzip the 1.4.0 archive. [Tributary catalogue page](https://open-mpc.github.io/p/tributary.html) · [Plugin Manager setup](https://open-mpc.github.io/install.html)
 
 1. Unzip `Tributary-1.4.0-mpc-armv7.zip` for **Gen1** or `Tributary-1.4.0-mpc-aarch64.zip` for **Gen2**.
 2. On MPC OS 3.10.1 or later, turn on **Enable Enhancements** and **External Plugin Support** in **Preferences → Enhancements**. Copy `portable/Stampman3000 - VST - Tributary` into `VST2 Plugins` at the root of your drive. For the older MPC OS 3.x installer, see `INSTALL.md` in the archive.
@@ -63,7 +57,7 @@ If a session cannot open, a log is written to `/media/EOS_DIGITAL/tributary.log`
 
 ## Compatibility
 
-Tributary **1.3.0** was tested with a Digitone II on a Gen1 **MPC One running MPC OS 3.10.1**. The log also covers older releases on MPC OS 3.10.1.12 and 3.9.1.2. A Gen2 zip is available and its hardware test is pending. [Hardware test log](tested.json)
+Tributary is built for **Gen1** (`armv7`) and **Gen2** (`aarch64`). The hardware log is a Digitone II on a Gen1 MPC One: **1.3.0** and **1.2.6** on MPC OS **3.10.1**, **1.2.5** and **1.2.4** on MPC OS **3.10.1.12**, and **1.1.0** on MPC OS **3.9.1.2**. The log has no Gen2 row yet. [Hardware test log](tested.json)
 
 ## Build
 
@@ -88,11 +82,10 @@ The toolchain uses `arm32v7/gcc:11-bullseye` for Gen1 (`pluginList-arm`) and `ar
 
 The catalogue package uses the Open MPC release tools. Build both targets and see [AGENTS.md](AGENTS.md) for the packaging checks.
 
-The host test checks the USB decisions, the device table, and that arming Capture does not change the monitored audio. It needs Linux headers, so it runs in a container. The capture timing test is the same script, and it also runs on a Mac:
+The host test checks the USB decisions, the device table, and that old project chunks bring the switches and the level back. It needs Linux headers, so it runs in a container:
 
 ```
 sh test/run.sh
-cc -std=gnu11 -O1 -Wall -Wextra -pthread -o /tmp/capture_test test/capture_test.c src/capture.c -lm && /tmp/capture_test
 ```
 
 ## Further development

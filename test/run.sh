@@ -2,7 +2,7 @@
 # Builds and runs the probe's host tests in a Linux container. The probe uses usbfs and sysfs
 # headers that macOS does not have, so this cannot run natively on a Mac. Four suites run in
 # one chain, each built then run before the next: the probe decisions (host_test), the
-# capture clock (capture_test), the project-state save/restore path (state_test), and the
+# placeholder slots (capture_test), the project-state save/restore path (state_test), and the
 # state-restore regression (tributary-regression). Any failed build or run stops the chain.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)

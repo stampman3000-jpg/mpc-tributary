@@ -1,4 +1,5 @@
-/* Bar-locked loop capture. The audio thread only copies samples.
+/* Placeholders for the cap_* parameter slots. Old projects still address
+ * these keys. Nothing here arms, records, writes a file, or opens a socket.
  * Copyright (C) 2026 Stampman3000
  * This program is free software under the GNU General Public License, version 3.
  */
@@ -41,9 +42,7 @@ enum {
     CAP_ERR_DISK
 };
 
-/* One host block. ppq is the playhead at the first sample.
- * bar_start < 0 means "work it out from ppq and the meter".
- * cycle is the host loop. cycle == 0 means the host did not say. */
+/* One host block. The engine still receives the clock. These fields are not used. */
 typedef struct {
     double ppq;
     double bpm;
@@ -58,7 +57,7 @@ typedef struct {
     uint64_t block_ts_us; /* 0 = sample CLOCK_MONOTONIC inside cap_transport() */
 } cap_time_t;
 
-/* Clip Bridge POS snapshot (960 PPQ, CLOCK_MONOTONIC microseconds). */
+/* Old clock snapshot. Accepted and ignored. */
 typedef struct {
     int playing;
     double bpm;
@@ -105,16 +104,11 @@ int cap_set_auto(cap_t *c, int on);
 int cap_arm(cap_t *c);
 void cap_cancel(cap_t *c);
 
-/* Audio thread. No allocation, no file, no lock. */
+/* Audio thread. These calls do nothing. */
 void cap_transport(cap_t *c, const cap_time_t *t);
 void cap_audio(cap_t *c, const int16_t *lr, int frames);
-/* Observe the live source stream (even while armed) to detect when MIDI-start
- * audio begins arriving and to track the USB ring fill level. */
 void cap_note_source(cap_t *c, const int16_t *lr, int frames, uint32_t ring_behind);
-/* The output samples of this block that belong in the take. Clears them
- * so a later render in the same host block can take the rest. */
 void cap_take_span(cap_t *c, int frames, int *skip, int *keep);
-/* Append already-chosen samples. Used for the Digitone's own 48 kHz frames. */
 void cap_write(cap_t *c, const int16_t *lr, int frames);
 void cap_set_rate(cap_t *c, int rate);
 
