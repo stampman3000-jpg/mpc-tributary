@@ -9,7 +9,7 @@ Bring Elektron Overbridge outputs straight into an MPC track over USB.
 
 ![Tributary output switches on the MPC](screenshots/tributary.png)
 
-Tributary is a small Overwitch rework for MPC standalone. Several copies can sit on several tracks. They share one USB read and resample each enabled output together. Each copy sums the outputs whose switches are on. A mono output is sent to both sides. Levels stay on the Elektron machine.
+Tributary is a small Overwitch rework for MPC standalone. Several copies can sit on several tracks. Since 1.4.1, they share one USB read and resample each enabled output together, so another copy mostly adds the cost of mixing its switches. The 32-tap filter gives the same output as 1.4.0 in the host replay. Each copy sums the outputs whose switches are on. A mono output is sent to both sides. Levels stay on the Elektron machine.
 
 ## Caveats
 

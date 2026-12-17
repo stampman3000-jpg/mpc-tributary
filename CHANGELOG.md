@@ -2,8 +2,8 @@
 
 ## 1.4.1
 
-- Active copies share one resampling clock and output ring. Each copy keeps its switches, level, and meter.
-- ARM builds use NEON for the same 32-tap filter and adaptive USB spare.
+- Active copies share one resampling clock and output ring, reducing the CPU each extra copy uses. Each copy keeps its switches, level, and meter.
+- ARM builds use NEON for the same 32-tap filter and adaptive USB spare. The host replay matches 1.4.0 sample for sample.
 
 ## 1.4.0
 
